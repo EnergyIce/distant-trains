@@ -20,7 +20,7 @@ It works on any server running Create, with nothing installed on the server: the
 
   Carriages you have never seen up close show as boxes in the style of Create's train map (white roof, the train's map colour, outline, a white front end in driving direction), then as dots.
 - **Copycats and Framed Blocks** show the block they imitate, Steam 'n' Rails bogeys their style.
-- **Voxy support**: trains fade into Voxy's distance fog like its terrain, are hidden past its LOD range and are hidden behind distant LOD hills. This goes through reflection only, the mod contains no Voxy code and runs fine without it.
+- **Voxy support** ([1.20.1 Forge backport](https://github.com/EnergyIce/voxy)): trains fade into Voxy's distance fog like its terrain, are hidden past its LOD range and are hidden behind distant LOD hills. This goes through reflection only, the mod contains no Voxy code and runs fine without it.
 - **Optional server part**: `/distanttrains bake` sends every carriage on the network to your client, so you get detailed LODs of trains you have never been near.
 - **Settings in Create's style**, with Create's config screen.
 
@@ -29,7 +29,7 @@ It works on any server running Create, with nothing installed on the server: the
 - Minecraft 1.20.1 with Forge 47 or newer
 - Create 6.0 or newer, on the client and the server
 
-Optional: [Voxy](https://modrinth.com/mod/voxy) for LOD terrain.
+Optional: [Voxy for Forge 1.20.1](https://github.com/EnergyIce/voxy) for LOD terrain. Voxy itself only targets newer Minecraft versions; this backport is the build Distant Trains is made to work with.
 
 ## Installation
 
@@ -64,7 +64,7 @@ Carriages you see up close, or receive through `/distanttrains bake`, are stored
 
 - Shaderpacks (Oculus) are untested.
 - Parts drawn by block entity renderers (bogeys, sliding doors) are frozen in place in the detailed models.
-- The Voxy integration reads values that not every Voxy build exposes. If it doesn't recognise your version, it logs one warning and turns itself off; trains then show without fog and range limit.
+- The Voxy integration is made for the [1.20.1 Forge backport](https://github.com/EnergyIce/voxy). If it doesn't recognise a Voxy build, it logs one warning and turns itself off; trains then show without fog and range limit.
 - Distant Horizons isn't supported yet.
 
 ## Building
