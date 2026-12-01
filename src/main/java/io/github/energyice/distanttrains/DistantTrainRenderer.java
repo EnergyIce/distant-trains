@@ -1,0 +1,642 @@
+package io.github.energyice.distanttrains;
+
+import com.mojang.blaze3d.shaders.FogShape;
+import com.mojang.blaze3d.systems.RenderSystem;
+import com.mojang.blaze3d.vertex.BufferBuilder;
+import com.mojang.blaze3d.vertex.BufferUploader;
+import com.mojang.blaze3d.vertex.DefaultVertexFormat;
+import com.mojang.blaze3d.vertex.Tesselator;
+import com.mojang.blaze3d.vertex.VertexBuffer;
+import com.mojang.blaze3d.vertex.VertexFormat;
+import com.simibubi.create.CreateClient;
+import com.simibubi.create.compat.trainmap.TrainMapSyncClient;
+import com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
+import net.minecraft.Util;
+import net.minecraft.client.Camera;
+import net.minecraft.client.Minecraft;
+import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.client.renderer.RenderType;
+import net.minecraft.client.renderer.ShaderInstance;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.util.Mth;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.Vec3;
+import net.minecraftforge.api.distmarker.Dist;
+import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
+import net.minecraftforge.client.event.RenderLevelStageEvent;
+import net.minecraftforge.event.TickEvent;
+import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.common.Mod;
+import org.joml.Matrix4f;
+import org.joml.Vector3f;
+
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+
+//Draws every carriage whose real entity isn't loaded: a box along its track while it's big enough on screen, a dot
+// further away. Positions come from Create's train map feed (TrainMapSyncClient), which the server sends to any client
+// that keeps requesting it, like an open Xaero/JourneyMap map.
+@Mod.EventBusSubscriber(modid = DistantTrains.MOD_ID, value = Dist.CLIENT)
+public final class DistantTrainRenderer {
+    //The server sends positions every 5 ticks, this is only the starting guess, the real interval is measured
+    private static final double DEFAULT_INTERVAL = 5 / 20.0;
+    //Without a packet for this long the old snapshots are stale (requests paused, server stalled), start over
+    private static final double RESET_GAP = 2;
+    //Enough for the spline around the render time (see spline)
+    private static final int MAX_SNAPSHOTS = 6;
+    //Ahead of the newest packet the position is extrapolated, at most this many packet intervals
+    private static final double MAX_EXTRAPOLATION = 1;
+    //Create's tracking range for carriage entities (15 chunks)
+    private static final double CARRIAGE_TRACKING_RANGE = 15 * 16;
+    //Boxes of unseen carriages: how far a carriage reaches past its outer anchor when there's no neighbour to measure
+    // against (Create only syncs the anchors: bogey pivots, the bottom of the bogey block)
+    private static final double DEFAULT_OVERHANG = 1.5;
+    //Air between two carriages: Create needs at least one block between them
+    private static final double COUPLING_GAP = 1;
+    //Sanity limit, carriages with an odd spacing to their neighbour shouldn't turn into huge boxes
+    private static final double MAX_OVERHANG = 16;
+    //Detail levels of carriages seen up close before, limits in the config (levelLimits); below L3 a dot
+    private static final int L0 = 0, L1 = 1, L2 = 2, L3 = 3, DOT = 4;
+    //Carriages are looked up while one this long would still be more than a dot
+    private static final double MAX_CARRIAGE_LENGTH = 64;
+    //Box corners: bit 0 front (leading end), bit 1 right, bit 2 top. Faces as corner quadruples, counter-clockwise
+    // seen from outside so back faces get culled: top, bottom, left, right, front end, back end.
+    static final int[][] FACES = CarriageShell.FACES;
+    //Like the map sprites: white roof, walls in the train's colour. Walls and bottom slightly darker so the shape
+    // reads in 3D.
+    private static final float[] SHADES = {1, 0.6f, 1, 1, 0.8f, 0.8f};
+    private static final int TOP_FACE = 0, FRONT_FACE = 4, BACK_FACE = 5;
+    private static final int[] SQUARE = {0, 1, 2, 3};
+    //Create's 16 train map colours (Train.mapColorIndex, picked in the station screen), sampled from
+    // textures/gui/trainmap_sprite_sheet.png: the sprite's wall colour and its outline colour
+    private static final int[] MAP_COLOURS = {0x696A6A, 0x8E6348, 0x67BF31, 0x3D6EBD, 0x303036, 0xB63A3A, 0x23853F, 0xA558C0,
+            0x4A555A, 0xEC9E37, 0x22AFAF, 0xDF68BD, 0x8A8A83, 0xE0B73E, 0x44C0D0, 0xF9B3BF};
+    private static final int[] MAP_OUTLINES = {0x000000, 0x4A3327, 0x1D674B, 0x313969, 0x1D1D1F, 0x6A2033, 0x164528, 0x682376,
+            0x262E31, 0xB65C3A, 0x166B71, 0x833A67, 0x4A555A, 0xC5774E, 0x337183, 0x9E465F};
+    private static final int WHITE = 0xFFFFFF;
+    //Outline hulls and dots each get their own buffer, drawn with their own depth state (see onRenderLevel)
+    private static final BufferBuilder hullBuffer = new BufferBuilder(256);
+    private static final BufferBuilder dotBuffer = new BufferBuilder(256);
+    //This frame's fog, null for none
+    private static Fog fog;
+
+    private record CarriageKey(UUID train, int index) {}
+
+    //backwards: the train drives towards its last carriage, Create's map puts the head sprite there then
+    private record TrainState(float[] positions, List<ResourceKey<Level>> dimensions, boolean backwards) {}
+
+    //time is a smoothed arrival time in seconds, see addSnapshot
+    private record Snapshot(double time, Map<UUID, TrainState> trains) {}
+
+    private static final ArrayDeque<Snapshot> snapshots = new ArrayDeque<>();
+    //Last detail level per seen carriage, for the hysteresis in level()
+    private static final Map<CarriageKey, Integer> levels = new HashMap<>();
+    private static double lastArrival;
+    private static double interval = DEFAULT_INTERVAL;
+
+    //Settings (DistantTrainsConfig), read once per frame. renderDelay: packet intervals far trains are drawn in the
+    // past. nearDelay, nearBand: seconds near the real carriages, blocks to get there. box*: map style boxes of unseen
+    // carriages. levelLimits: L0-L2 pixels per block, L3 pixels of carriage length.
+    private static double renderDelay, nearDelay, nearBand, boxWidth, boxHeight, dotPixels, outlinePixels, depthBias,
+            hysteresis, boxMinPixels;
+    private static final double[] levelLimits = new double[4];
+    private static boolean showDots, unseenBoxes, lodFog, lodRange;
+
+    private DistantTrainRenderer() {}
+
+    private static void loadSettings() {
+        var config = DistantTrainsConfig.client();
+        renderDelay = config.smoothing.getF();
+        nearDelay = config.handoverDelay.getF();
+        nearBand = config.handoverDistance.getF();
+        boxWidth = config.unseenWidth.getF();
+        boxHeight = config.unseenHeight.getF();
+        dotPixels = config.dotSize.getF();
+        outlinePixels = config.unseenOutline.getF();
+        depthBias = config.depthBias.getF();
+        hysteresis = config.hysteresis.getF();
+        boxMinPixels = config.boxMinimum.getF();
+        levelLimits[L0] = config.fullDetail.getF();
+        levelLimits[L1] = config.shell.getF();
+        levelLimits[L2] = config.outline.getF();
+        levelLimits[L3] = config.box.getF();
+        showDots = config.dots.get();
+        unseenBoxes = config.unseenBoxes.get();
+        lodFog = config.lodFog.get();
+        lodRange = config.lodRange.get();
+    }
+
+    @SubscribeEvent
+    public static void onClientTick(TickEvent.ClientTickEvent event) {
+        if (event.phase != TickEvent.Phase.END || Minecraft.getInstance().level == null) return;
+        if (!DistantTrainsConfig.client().enabled.get()) return;
+        //Sends a request every 5th call, the server keeps sending while requests keep coming
+        TrainMapSyncClient.requestData();
+    }
+
+    @SubscribeEvent
+    public static void onLogout(ClientPlayerNetworkEvent.LoggingOut event) {
+        TrainMapSyncClient.stopRequesting();
+        snapshots.clear();
+        levels.clear();
+        CarriageCache.clear();
+    }
+
+    //Called by TrainMapSyncClientMixin for every train map packet the client applies (on the main thread). The server
+    // sends one every 5 ticks, so consecutive snapshots are always one such step apart.
+    public static void onTrainMapPacket() {
+        addSnapshot(Util.getNanos() / 1e9);
+    }
+
+    //Snapshot interpolation: packets arrive roughly every 5 ticks but with jitter (network, server lag), lerping
+    // straight from the previous to the latest packet stops and jumps whenever one is early or late
+    private static void addSnapshot(double now) {
+        Map<UUID, TrainState> trains = new HashMap<>();
+        for (var train : TrainMapSyncClient.currentData.entrySet()) {
+            var entry = train.getValue();
+            if (entry.positions == null || entry.dimensions == null) continue;
+            //Create mutates the previous positions array on dimension changes, keep our own copy
+            trains.put(train.getKey(), new TrainState(entry.positions.clone(), entry.dimensions, entry.backwards));
+        }
+
+        Snapshot last = snapshots.peekLast();
+        double time;
+        if (last == null || now - lastArrival > RESET_GAP) {
+            snapshots.clear();
+            interval = DEFAULT_INTERVAL;
+            time = now;
+        } else {
+            interval += (now - lastArrival - interval) * 0.1;
+            //Timestamps follow a steady clock that is only nudged towards the real arrival, so arrival jitter
+            // doesn't turn into speed changes of the dots
+            double predicted = last.time() + interval;
+            time = Math.max(predicted + (now - predicted) * 0.2, last.time() + 1e-3);
+        }
+        lastArrival = now;
+        snapshots.addLast(new Snapshot(time, trains));
+        if (snapshots.size() > MAX_SNAPSHOTS) snapshots.removeFirst();
+    }
+
+    @SubscribeEvent
+    public static void onRenderLevel(RenderLevelStageEvent event) {
+        if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_PARTICLES) return;
+        var mc = Minecraft.getInstance();
+        if (mc.level == null || !DistantTrainsConfig.client().enabled.get()) return;
+        loadSettings();
+
+        double now = Util.getNanos() / 1e9;
+        if (snapshots.isEmpty()) return;
+
+        //Real carriages show up within Create's tracking range, unless the client sees fewer chunks than that
+        double entityRange = Math.min(CARRIAGE_TRACKING_RANGE, mc.options.getEffectiveRenderDistance() * 16);
+
+        Set<CarriageKey> loaded = new HashSet<>();
+        for (Entity entity : mc.level.entitiesForRendering()) {
+            if (entity instanceof CarriageContraptionEntity carriage) {
+                loaded.add(new CarriageKey(carriage.trainId, carriage.carriageIndex));
+                //Only now does the client know the carriage's blocks, keep them for when it's far away again
+                Vec3 forward = forward(carriage.trainId, carriage.carriageIndex);
+                if (forward != null) CarriageCache.capture(carriage, forward);
+            }
+        }
+
+        Camera camera = event.getCamera();
+        var cam = camera.getPosition();
+        Vector3f left = camera.getLeftVector(), up = camera.getUpVector();
+        Matrix4f pose = event.getPoseStack().last().pose();
+        //Blocks per pixel at distance 1: m11 is 1/tan(fov/2), the screen is 2 such units high
+        double pixelSize = 2 / (event.getProjectionMatrix().m11() * mc.getWindow().getHeight());
+        //GameRendererMixin pushes the far plane out to 65536. A dot past it is pulled in along the view ray and shrunk
+        // by the same factor: same spot and size on screen, still clipped and depth tested
+        double maxDistance = mc.gameRenderer.getDepthFar() * 0.99;
+        var dimension = mc.level.dimension();
+        //With an LOD mod, trains end where its terrain ends and fade into its fog. Without one there is nothing
+        // past the render distance to match, so trains show at any distance, unfogged.
+        VoxyCompat.View lod = lodRange || lodFog ? VoxyCompat.view() : null;
+        fog = lod == null || !lodFog || !lod.fog() || Math.abs(lod.fogEnd() - lod.fogStart()) <= 1 ? null
+                : new Fog(lod.fogStart(), lod.fogEnd(), lod.fogIntensity(), lod.fogDensity(), lod.fogColour(),
+                RenderSystem.getShaderFogShape() == FogShape.CYLINDER);
+
+        BufferBuilder buffer = Tesselator.getInstance().getBuilder();
+        buffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+        hullBuffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+        dotBuffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
+        float[] corners = new float[24];
+        List<ModelDraw> modelDraws = new ArrayList<>();
+        CarriageCache.startFrame();
+        for (var train : snapshots.peekLast().trains().entrySet()) {
+            UUID id = train.getKey();
+            //Far away the train is drawn renderDelay intervals in the past, smooth even when packets come late.
+            // Coming up to the real carriages that delay would put it many blocks behind them, so it slides towards
+            // nearDelay on the way in, one time for the whole train so its carriages stay together.
+            double near = 1 - Mth.clamp((nearestCarriage(train.getValue(), cam, dimension) - entityRange) / nearBand, 0, 1);
+            double renderTime = now - Mth.lerp(near, interval * renderDelay, nearDelay);
+            //The train's snapshots, oldest first, as far back as it kept the same carriages
+            TrainState next = train.getValue();
+            List<TrainState> states = new ArrayList<>();
+            List<Double> times = new ArrayList<>();
+            for (Snapshot snapshot : snapshots) {
+                TrainState state = snapshot.trains().get(id);
+                if (state == null || state.positions().length != next.positions().length) {
+                    states.clear();
+                    times.clear();
+                    continue;
+                }
+                states.add(state);
+                times.add(snapshot.time());
+            }
+            double index = snapshotIndex(times, renderTime);
+
+            //Every client knows every train (TrainPacket), including the map colour picked for it
+            var clientTrain = CreateClient.RAILWAYS.trains.get(train.getKey());
+            int colourIndex = clientTrain == null ? 0 : Math.floorMod(clientTrain.mapColorIndex, MAP_COLOURS.length);
+            int colour = MAP_COLOURS[colourIndex], outline = MAP_OUTLINES[colourIndex];
+            int carriages = Math.min(next.positions().length / 6, next.dimensions().size());
+            //Interpolated anchors relative to the camera, laid out like Create's: leading xyz, trailing xyz per
+            // carriage. Boxes are sized against their neighbours, so all of them first.
+            double[] anchors = new double[carriages * 6];
+            boolean[] here = new boolean[carriages];
+            double[] points = new double[states.size()];
+            for (int i = 0; i < carriages; i++) {
+                //null when the carriage is in a portal between dimensions
+                var carriageDimension = next.dimensions().get(i);
+                here[i] = dimension.equals(carriageDimension);
+                if (!here[i]) continue;
+                for (int k = i * 6; k < i * 6 + 6; k++) {
+                    for (int s = states.size() - 1; s >= 0; s--) {
+                        var dimensions = states.get(s).dimensions();
+                        boolean sameDimension = i < dimensions.size() && carriageDimension.equals(dimensions.get(i));
+                        //Before it came through a portal: hold the first position on this side
+                        points[s] = sameDimension || s == states.size() - 1 ? states.get(s).positions()[k] : points[s + 1];
+                    }
+                    double camAxis = k % 3 == 0 ? cam.x : k % 3 == 1 ? cam.y : cam.z;
+                    anchors[k] = spline(points, index) - camAxis;
+                }
+            }
+
+            //The carriage the train drives towards gets a white end
+            int head = next.backwards() ? carriages - 1 : 0;
+            for (int i = 0; i < carriages; i++) {
+                if (!here[i] || loaded.contains(new CarriageKey(train.getKey(), i))) continue;
+                int a = i * 6;
+                double fx = anchors[a] - anchors[a + 3], fy = anchors[a + 1] - anchors[a + 4], fz = anchors[a + 2] - anchors[a + 5];
+                double anchorDistance = Math.sqrt(fx * fx + fy * fy + fz * fz);
+                double cx = (anchors[a] + anchors[a + 3]) / 2, cy = (anchors[a + 1] + anchors[a + 4]) / 2, cz = (anchors[a + 2] + anchors[a + 5]) / 2;
+                double distance = Math.sqrt(cx * cx + cy * cy + cz * cz);
+                //No terrain out there to put the train on
+                if (lod != null && lodRange && distance > lod.range()) continue;
+                float fogAmount = fog == null ? 0 : fog.amount(cx, cy + boxHeight / 2, cz);
+                if (fogAmount >= 0.999f) continue;
+                double pixel = distance * pixelSize;
+                if (anchorDistance < 1e-3) {
+                    dot(pose, left, up, cx, cy + boxHeight / 2, cz, pixel, maxDistance, tint(colour, 1, fogAmount));
+                    continue;
+                }
+                double pull = depthPull(distance);
+
+                fx /= anchorDistance;
+                fy /= anchorDistance;
+                fz /= anchorDistance;
+                //Up tilts with the track on slopes, right is across the track
+                double ux = -fx * fy, uy = 1 - fy * fy, uz = -fz * fy;
+                double upLength = Math.sqrt(ux * ux + uy * uy + uz * uz);
+                ux /= upLength;
+                uy /= upLength;
+                uz /= upLength;
+                double rx = fy * uz - fz * uy, ry = fz * ux - fx * uz, rz = fx * uy - fy * ux;
+                double[] frame = {fx, fy, fz, rx, ry, rz, ux, uy, uz};
+
+                //Carriages seen up close before: their own detail levels, by how many pixels a block covers
+                var key = new CarriageKey(id, i);
+                double perBlock = 1 / pixel;
+                var model = perBlock * MAX_CARRIAGE_LENGTH >= dotPixels ? CarriageCache.model(id, i) : null;
+                if (model != null) {
+                    var shell = model.shell();
+                    float length = shell == null ? 0 : shell.bounds()[1] - shell.bounds()[0];
+                    int level = level(perBlock, length, levels.getOrDefault(key, DOT));
+                    //Lower levels still being worked out in the background: full detail meanwhile, if it's close
+                    if (shell == null) level = level <= L2 ? L0 : DOT;
+                    levels.put(key, level);
+                    switch (level) {
+                        case L0 -> modelDraws.add(new ModelDraw(model.buffers, modelView(pose, model, cx, cy, cz, frame, pull)));
+                        case L1 -> modelDraws.add(new ModelDraw(shell.l1(), frameView(pose, cx, cy, cz, frame, pull)));
+                        case L2 -> modelDraws.add(new ModelDraw(shell.l2(), frameView(pose, cx, cy, cz, frame, pull)));
+                        case L3 -> {
+                            boundsCorners(corners, cx, cy, cz, frame, shell.bounds(), pixel * boxMinPixels, pull);
+                            for (int f = 0; f < FACES.length; f++) {
+                                quad(buffer, pose, corners, FACES[f], false, tint(shell.faceColours()[f], 1, fogAmount));
+                            }
+                        }
+                        default -> dot(pose, left, up, cx, cy + boxHeight / 2, cz, pixel, maxDistance, tint(colour, 1, fogAmount));
+                    }
+                    continue;
+                }
+
+                //Never seen up close: a map style box, a dot once that's too small
+                if (!unseenBoxes || pixel * dotPixels > boxWidth) {
+                    dot(pose, left, up, cx, cy + boxHeight / 2, cz, pixel, maxDistance, tint(colour, 1, fogAmount));
+                    continue;
+                }
+                //Each end reaches to the middle of the gap to the neighbouring carriage: the leading end towards
+                // the previous carriage's trailing anchor, the trailing end towards the next one's leading anchor
+                double front = i > 0 && here[i - 1] ? overhang(anchors, a, a - 3) : Double.NaN;
+                double back = i < carriages - 1 && here[i + 1] ? overhang(anchors, a + 3, a + 6) : Double.NaN;
+                //Outer ends of the train: assume the carriage is symmetric
+                if (Double.isNaN(front)) front = Double.isNaN(back) ? DEFAULT_OVERHANG : back;
+                if (Double.isNaN(back)) back = front;
+
+                int headFace = i != head ? -1 : next.backwards() ? BACK_FACE : FRONT_FACE;
+                boxCorners(corners, anchors, a, frame, front, back, 0, pull);
+                for (int f = 0; f < FACES.length; f++) {
+                    int faceColour = f == TOP_FACE || f == headFace ? WHITE : colour;
+                    quad(buffer, pose, corners, FACES[f], false, tint(faceColour, SHADES[f], fogAmount));
+                }
+                //Outline: a slightly bigger box seen from inside (reversed faces), so only its rim around the
+                // carriage stays visible. Grown with the distance to stay the same width on screen.
+                if (outlinePixels > 0) {
+                    boxCorners(corners, anchors, a, frame, front, back, pixel * outlinePixels, pull);
+                    int outlineColour = tint(outline, 1, fogAmount);
+                    for (int[] face : FACES) {
+                        quad(hullBuffer, pose, corners, face, true, outlineColour);
+                    }
+                }
+            }
+        }
+
+        if (!modelDraws.isEmpty()) drawModels(modelDraws, event.getProjectionMatrix());
+
+        RenderSystem.setShader(GameRenderer::getPositionColorShader);
+        RenderSystem.enableDepthTest();
+        RenderSystem.enableCull();
+        //Outline hulls first and without depth writes, then the boxes over them. Far away the depth buffer can't
+        // tell a box from its hull 4 blocks behind it, letting them compete there made the boxes flicker.
+        var hulls = hullBuffer.endOrDiscardIfEmpty();
+        if (hulls != null) {
+            RenderSystem.depthMask(false);
+            BufferUploader.drawWithShader(hulls);
+        }
+        var boxes = buffer.endOrDiscardIfEmpty();
+        if (boxes != null) {
+            RenderSystem.depthMask(true);
+            BufferUploader.drawWithShader(boxes);
+        }
+        //Dots: depth tested against the world, no culling, they face the camera anyway
+        var dots = dotBuffer.endOrDiscardIfEmpty();
+        if (dots != null) {
+            RenderSystem.depthMask(false);
+            RenderSystem.disableCull();
+            BufferUploader.drawWithShader(dots);
+            RenderSystem.enableCull();
+            RenderSystem.depthMask(true);
+        }
+    }
+
+    //The 8 corners of a carriage box (bit 0 front, bit 1 right, bit 2 top), grown by `grow` on every side and
+    // scaled towards the camera by `pull` (see depthPull). frame: forward, right, up unit vectors.
+    private static void boxCorners(float[] corners, double[] anchors, int a, double[] frame, double front, double back,
+                                   double grow, double pull) {
+        for (int c = 0; c < 8; c++) {
+            boolean isFront = (c & 1) != 0;
+            int end = isFront ? a : a + 3;
+            double along = isFront ? front + grow : -back - grow;
+            double across = (c & 2) != 0 ? boxWidth / 2 + grow : -boxWidth / 2 - grow;
+            double height = (c & 4) != 0 ? boxHeight + grow : -grow;
+            for (int k = 0; k < 3; k++) {
+                corners[c * 3 + k] = (float) ((anchors[end + k] + frame[k] * along + frame[3 + k] * across + frame[6 + k] * height) * pull);
+            }
+        }
+    }
+
+    //Detail level for a seen carriage. Each level holds while its measure stays above its limit; switching to more
+    // detail needs hysteresis more than the limit, back to less detail hysteresis less, so a carriage right at a
+    // limit doesn't flip back and forth. length: the carriage's measured length in blocks (L3 to dot).
+    private static int level(double perBlock, double length, int previous) {
+        double[] measure = {perBlock, perBlock, perBlock, perBlock * length};
+        for (int level = L0; level <= L3; level++) {
+            double limit = levelLimits[level] * (previous <= level ? 1 / hysteresis : hysteresis);
+            if (measure[level] >= limit) return level;
+        }
+        return DOT;
+    }
+
+    //The 8 corners of a seen carriage's measured box (bit 0 front, bit 1 right, bit 2 top). bounds: along, across
+    // and up ranges from the carriage origin (CarriageShell.Data). Width and height grow to at least minSize, so a
+    // distant carriage stays a solid line instead of flickering sub-pixel slivers.
+    private static void boundsCorners(float[] corners, double ox, double oy, double oz, double[] frame, float[] bounds,
+                                      double minSize, double pull) {
+        double across0 = bounds[2], across1 = bounds[3], up0 = bounds[4], up1 = bounds[5];
+        double grow = Math.max(0, minSize - (across1 - across0)) / 2;
+        across0 -= grow;
+        across1 += grow;
+        grow = Math.max(0, minSize - (up1 - up0)) / 2;
+        up0 -= grow;
+        up1 += grow;
+        for (int c = 0; c < 8; c++) {
+            double along = (c & 1) != 0 ? bounds[1] : bounds[0];
+            double across = (c & 2) != 0 ? across1 : across0;
+            double height = (c & 4) != 0 ? up1 : up0;
+            corners[c * 3] = (float) ((ox + frame[0] * along + frame[3] * across + frame[6] * height) * pull);
+            corners[c * 3 + 1] = (float) ((oy + frame[1] * along + frame[4] * across + frame[7] * height) * pull);
+            corners[c * 3 + 2] = (float) ((oz + frame[2] * along + frame[5] * across + frame[8] * height) * pull);
+        }
+    }
+
+    private record ModelDraw(Map<RenderType, VertexBuffer> buffers, Matrix4f modelView) {}
+
+    //Model view matrix for things in carriage frame coordinates (along its forward, right, up from the middle of its
+    // anchors) -> camera relative world, scaled towards the camera by pull (see depthPull)
+    private static Matrix4f frameView(Matrix4f pose, double ox, double oy, double oz, double[] frame, double pull) {
+        var toWorld = new Matrix4f((float) frame[0], (float) frame[1], (float) frame[2], 0, (float) frame[3], (float) frame[4],
+                (float) frame[5], 0, (float) frame[6], (float) frame[7], (float) frame[8], 0, (float) ox, (float) oy, (float) oz, 1);
+        return new Matrix4f(pose).scale((float) pull).mul(toWorld);
+    }
+
+    //Model view matrix for a carriage's full detail model: contraption coordinates -> carriage frame -> world
+    private static Matrix4f modelView(Matrix4f pose, CarriageCache.Model model, double ox, double oy, double oz,
+                                      double[] frame, double pull) {
+        var f = model.forward.getNormal();
+        //Contraption -> frame: along = forward . p, across = (forward x up) . p, height = p.y, all from the origin
+        var toFrame = new Matrix4f(f.getX(), -f.getZ(), 0, 0, 0, 0, 1, 0, f.getZ(), f.getX(), 0, 0, 0, 0, 0, 1)
+                .translate((float) -model.origin.x, (float) -model.origin.y, (float) -model.origin.z);
+        return frameView(pose, ox, oy, oz, frame, pull).mul(toFrame);
+    }
+
+    //Carriage models with the game's own chunk layers and shaders, so they look like terrain. Fog: the shaders
+    // only know vanilla's, so Voxy's is put in its place for these draws (without Voxy's density curve).
+    private static void drawModels(List<ModelDraw> draws, Matrix4f projection) {
+        float fogStart = RenderSystem.getShaderFogStart(), fogEnd = RenderSystem.getShaderFogEnd();
+        float[] fogColour = RenderSystem.getShaderFogColor().clone();
+        FogShape fogShape = RenderSystem.getShaderFogShape();
+        if (fog != null) {
+            RenderSystem.setShaderFogStart(fog.start());
+            RenderSystem.setShaderFogEnd(fog.end());
+            RenderSystem.setShaderFogColor(fog.colour()[0], fog.colour()[1], fog.colour()[2]);
+            RenderSystem.setShaderFogShape(fog.cylinder() ? FogShape.CYLINDER : FogShape.SPHERE);
+        } else {
+            //No LOD mod: no fog, vanilla's would hide everything past the render distance
+            RenderSystem.setShaderFogStart(Float.MAX_VALUE);
+            RenderSystem.setShaderFogEnd(Float.MAX_VALUE);
+        }
+        //The game's chunk layers in its order (solid first, translucent last), then what block entity renderers used
+        Set<RenderType> layers = new LinkedHashSet<>(RenderType.chunkBufferLayers());
+        draws.forEach(draw -> layers.addAll(draw.buffers().keySet()));
+        for (RenderType layer : layers) {
+            if (draws.stream().noneMatch(draw -> draw.buffers().containsKey(layer))) continue;
+            layer.setupRenderState();
+            ShaderInstance shader = RenderSystem.getShader();
+            //A modded render type without a shader of its own can't be drawn this way
+            if (shader != null) {
+                //Chunk shaders add a chunk offset, the matrix already places the model
+                if (shader.CHUNK_OFFSET != null) shader.CHUNK_OFFSET.set(0f, 0f, 0f);
+                for (ModelDraw draw : draws) {
+                    VertexBuffer buffer = draw.buffers().get(layer);
+                    if (buffer == null) continue;
+                    buffer.bind();
+                    buffer.drawWithShader(draw.modelView(), projection, shader);
+                }
+            }
+            layer.clearRenderState();
+        }
+        VertexBuffer.unbind();
+        RenderSystem.setShaderFogStart(fogStart);
+        RenderSystem.setShaderFogEnd(fogEnd);
+        RenderSystem.setShaderFogColor(fogColour[0], fogColour[1], fogColour[2], fogColour[3]);
+        RenderSystem.setShaderFogShape(fogShape);
+    }
+
+    //Newest known leading direction of a carriage (from its trailing to its leading anchor), null if unknown
+    private static Vec3 forward(UUID train, int index) {
+        Snapshot newest = snapshots.peekLast();
+        TrainState state = newest == null ? null : newest.trains().get(train);
+        if (state == null || index < 0 || index * 6 + 6 > state.positions().length) return null;
+        float[] p = state.positions();
+        int a = index * 6;
+        Vec3 forward = new Vec3(p[a] - p[a + 3], p[a + 1] - p[a + 4], p[a + 2] - p[a + 5]);
+        return forward.lengthSqr() < 1e-6 ? null : forward;
+    }
+
+    //Render time as a position in the train's snapshots: 1.5 is halfway from the second to the third. Past the
+    // newest it carries on at the measured packet interval, at most MAX_EXTRAPOLATION snapshots ahead.
+    private static double snapshotIndex(List<Double> times, double time) {
+        int last = times.size() - 1;
+        if (time <= times.get(0)) return 0;
+        for (int s = 0; s < last; s++) {
+            if (time < times.get(s + 1)) return s + (time - times.get(s)) / (times.get(s + 1) - times.get(s));
+        }
+        return last + Math.min((time - times.get(last)) / interval, MAX_EXTRAPOLATION);
+    }
+
+    //One coordinate of an anchor at a snapshot index, on a Catmull-Rom spline through its snapshot positions. The
+    // server sends them at a fixed tick interval, so they are evenly spaced in time. A straight line between two of
+    // them cuts every curve short (the carriages wobbled inwards once per packet); the spline follows the arc. Past
+    // either end the points are continued quadratically, so a train keeps following a steady curve ahead of the
+    // newest packet instead of running straight off it and snapping back.
+    static double spline(double[] points, double index) {
+        int n = points.length;
+        if (n == 1) return points[0];
+        //e[1..n] are the points, e[0] and e[n+1], e[n+2] their continuation
+        double[] e = new double[n + 3];
+        System.arraycopy(points, 0, e, 1, n);
+        boolean quadratic = n >= 3;
+        e[0] = quadratic ? 3 * e[1] - 3 * e[2] + e[3] : 2 * e[1] - e[2];
+        e[n + 1] = quadratic ? 3 * e[n] - 3 * e[n - 1] + e[n - 2] : 2 * e[n] - e[n - 1];
+        e[n + 2] = quadratic ? 3 * e[n + 1] - 3 * e[n] + e[n - 1] : 2 * e[n + 1] - e[n];
+        int i = Math.min((int) Math.floor(index), n - 1);
+        double t = index - i, p0 = e[i], p1 = e[i + 1], p2 = e[i + 2], p3 = e[i + 3];
+        return 0.5 * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (3 * p1 - p0 - 3 * p2 + p3) * t * t * t);
+    }
+
+    //Distance from the camera to the train's closest carriage in this dimension, infinite if none is here
+    private static double nearestCarriage(TrainState train, Vec3 cam, ResourceKey<Level> dimension) {
+        double nearest = Double.POSITIVE_INFINITY;
+        float[] p = train.positions();
+        for (int i = 0; i < Math.min(p.length / 6, train.dimensions().size()); i++) {
+            if (!dimension.equals(train.dimensions().get(i))) continue;
+            int a = i * 6;
+            double x = (p[a] + p[a + 3]) / 2 - cam.x, y = (p[a + 1] + p[a + 4]) / 2 - cam.y, z = (p[a + 2] + p[a + 5]) / 2 - cam.z;
+            nearest = Math.min(nearest, Math.sqrt(x * x + y * y + z * z));
+        }
+        return nearest;
+    }
+
+    //Distance from an anchor to the middle of the gap to the neighbouring carriage's anchor, minus half the air gap
+    private static double overhang(double[] anchors, int anchor, int neighbour) {
+        double dx = anchors[neighbour] - anchors[anchor];
+        double dy = anchors[neighbour + 1] - anchors[anchor + 1];
+        double dz = anchors[neighbour + 2] - anchors[anchor + 2];
+        return Mth.clamp((Math.sqrt(dx * dx + dy * dy + dz * dz) - COUPLING_GAP) / 2, 0.5, MAX_OVERHANG);
+    }
+
+    //Voxy's LOD fog (post/blit_texture_depth_cutout.frag), so carriages fade exactly like the terrain they're on.
+    // colour: rgb 0..1. cylinder: vanilla's cylindrical fog shape instead of spherical.
+    private record Fog(float start, float end, float intensity, float density, float[] colour, boolean cylinder) {
+        float amount(double x, double y, double z) {
+            double distance = cylinder ? Math.max(Math.sqrt(x * x + z * z), Math.abs(y)) : Math.sqrt(x * x + y * y + z * z);
+            double t = Mth.clamp((distance - start) / (end - start), 0, 1);
+            t = t * t * (3 - 2 * t);
+            if (density > 0) t = (Math.exp(density * t) - 1) / (Math.exp(density) - 1);
+            return (float) Mth.clamp(t * intensity, 0, 1);
+        }
+    }
+
+    //colour darkened by shade, then mixed into the fog by fogAmount
+    private static int tint(int colour, float shade, float fogAmount) {
+        int rgb = 0;
+        for (int channel = 0; channel < 3; channel++) {
+            int shift = 16 - channel * 8;
+            float value = ((colour >> shift) & 255) * shade;
+            if (fogAmount > 0) value = Mth.lerp(fogAmount, value, fog.colour()[channel] * 255);
+            rgb |= Mth.clamp(Math.round(value), 0, 255) << shift;
+        }
+        return rgb;
+    }
+
+    //reversed: emit the corners in the opposite order, turning the face inwards
+    private static void quad(BufferBuilder buffer, Matrix4f pose, float[] corners, int[] face, boolean reversed, int rgb) {
+        int r = (rgb >> 16) & 255, g = (rgb >> 8) & 255, b = rgb & 255;
+        for (int n = 0; n < 4; n++) {
+            int corner = face[reversed ? 3 - n : n];
+            buffer.vertex(pose, corners[corner * 3], corners[corner * 3 + 1], corners[corner * 3 + 2]).color(r, g, b, 255).endVertex();
+        }
+    }
+
+    //A square in the train's colour, dotPixels wide on screen. No outline: a few pixels of outline on a few pixels
+    // of dot just turns it black. pixel: blocks per pixel at its distance.
+    private static void dot(Matrix4f pose, Vector3f left, Vector3f up, double x, double y, double z, double pixel,
+                            double maxDistance, int colour) {
+        //Past the far plane it is pulled in along the view ray and shrunk by the same factor: same spot and size on
+        // screen, still clipped and depth tested
+        if (!showDots) return;
+        double distance = Math.sqrt(x * x + y * y + z * z);
+        double scale = distance > maxDistance ? maxDistance / distance : 1;
+        scale *= depthPull(distance * scale);
+        square(pose, left, up, x * scale, y * scale, z * scale, pixel * dotPixels * scale, colour);
+    }
+
+    //Scale towards the camera that moves something at this distance depthBias depth buffer steps closer.
+    // Its spot and size on screen stay the same. A 24 bit depth buffer with near plane n tells apart surfaces
+    // about distance² / (n * 2^24) blocks apart: 0.2 blocks at 300, 30 at 5000. A carriage standing on LOD terrain
+    // is closer to it than that far away and would flicker in and out of the ground.
+    private static double depthPull(double distance) {
+        return Math.max(0.5, 1 - depthBias * distance / (GameRenderer.PROJECTION_Z_NEAR * (1 << 24)));
+    }
+
+    //Camera facing square centred on a camera relative point
+    private static void square(Matrix4f pose, Vector3f left, Vector3f up, double x, double y, double z, double size, int colour) {
+        float h = (float) size * 0.5f;
+        float px = (float) x, py = (float) y, pz = (float) z;
+        float lx = left.x() * h, ly = left.y() * h, lz = left.z() * h;
+        float ux = up.x() * h, uy = up.y() * h, uz = up.z() * h;
+        float[] corners = {px + lx + ux, py + ly + uy, pz + lz + uz, px + lx - ux, py + ly - uy, pz + lz - uz,
+                px - lx - ux, py - ly - uy, pz - lz - uz, px - lx + ux, py - ly + uy, pz - lz + uz};
+        quad(dotBuffer, pose, corners, SQUARE, false, colour);
+    }
+}
