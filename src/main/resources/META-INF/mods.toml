@@ -1,0 +1,37 @@
+modLoader = "javafml"
+loaderVersion = "[47,)"
+license = "MIT"
+issueTrackerURL = "https://github.com/EnergyIce/distant-trains/issues"
+
+[[mods]]
+modId = "distanttrains"
+version = "${file.jarVersion}"
+displayName = "Distant Trains"
+authors = "EnergyIce"
+# Works on any server running Create; on the server it is optional (only /distanttrains bake)
+displayTest = "IGNORE_ALL_VERSION"
+description = '''
+Shows Create trains beyond your render distance, using the train positions Create already syncs for its map integrations.
+Optional on the server: /distanttrains bake sends every train's carriages to your client for detailed LODs.
+'''
+
+[[dependencies.distanttrains]]
+modId = "forge"
+mandatory = true
+versionRange = "[47,)"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.distanttrains]]
+modId = "minecraft"
+mandatory = true
+versionRange = "[1.20.1,1.20.2)"
+ordering = "NONE"
+side = "CLIENT"
+
+[[dependencies.distanttrains]]
+modId = "create"
+mandatory = true
+versionRange = "[6.0.0,)"
+ordering = "AFTER"
+side = "CLIENT"

@@ -1,0 +1,11 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "io.github.energyice.distanttrains.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "distanttrains.refmap.json",
+  "client": ["GameRendererMixin", "TrainMapSyncClientMixin"],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

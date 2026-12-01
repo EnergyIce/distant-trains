@@ -1,0 +1,9 @@
+{
+  "distanttrains.bake.progress": "Baking train LODs: %s / %s carriages",
+  "distanttrains.bake.offered": "Distant Trains: offering %s carriages to your client...",
+  "distanttrains.bake.nothing": "Distant Trains: all %s carriages are already stored. Use /distanttrains bake force to send them again.",
+  "distanttrains.bake.done": "Distant Trains: %s carriages stored, %s skipped.",
+  "distanttrains.bake.running": "Distant Trains is already sending you carriages. Use /distanttrains bake cancel to stop.",
+  "distanttrains.bake.idle": "Distant Trains isn't sending you any carriages.",
+  "distanttrains.bake.cancelled": "Distant Trains: stopped after %s carriages."
+}
