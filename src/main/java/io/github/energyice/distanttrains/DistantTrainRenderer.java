@@ -75,12 +75,6 @@ public final class DistantTrainRenderer {
     private static final float[] SHADES = {1, 0.6f, 1, 1, 0.8f, 0.8f};
     private static final int TOP_FACE = 0, FRONT_FACE = 4, BACK_FACE = 5;
     private static final int[] SQUARE = {0, 1, 2, 3};
-    //Create's 16 train map colours (Train.mapColorIndex, picked in the station screen), sampled from
-    // textures/gui/trainmap_sprite_sheet.png: the sprite's wall colour and its outline colour
-    private static final int[] MAP_COLOURS = {0x696A6A, 0x8E6348, 0x67BF31, 0x3D6EBD, 0x303036, 0xB63A3A, 0x23853F, 0xA558C0,
-            0x4A555A, 0xEC9E37, 0x22AFAF, 0xDF68BD, 0x8A8A83, 0xE0B73E, 0x44C0D0, 0xF9B3BF};
-    private static final int[] MAP_OUTLINES = {0x000000, 0x4A3327, 0x1D674B, 0x313969, 0x1D1D1F, 0x6A2033, 0x164528, 0x682376,
-            0x262E31, 0xB65C3A, 0x166B71, 0x833A67, 0x4A555A, 0xC5774E, 0x337183, 0x9E465F};
     private static final int WHITE = 0xFFFFFF;
     //Outline hulls and dots each get their own buffer, drawn with their own depth state (see onRenderLevel)
     private static final BufferBuilder hullBuffer = new BufferBuilder(256);
@@ -260,8 +254,8 @@ public final class DistantTrainRenderer {
 
             //Every client knows every train (TrainPacket), including the map colour picked for it
             var clientTrain = CreateClient.RAILWAYS.trains.get(train.getKey());
-            int colourIndex = clientTrain == null ? 0 : Math.floorMod(clientTrain.mapColorIndex, MAP_COLOURS.length);
-            int colour = MAP_COLOURS[colourIndex], outline = MAP_OUTLINES[colourIndex];
+            int colourIndex = clientTrain == null ? 0 : MapColours.index(clientTrain.mapColorIndex);
+            int colour = MapColours.WALLS[colourIndex], outline = MapColours.OUTLINES[colourIndex];
             int carriages = Math.min(next.positions().length / 6, next.dimensions().size());
             //Interpolated anchors relative to the camera, laid out like Create's: leading xyz, trailing xyz per
             // carriage. Boxes are sized against their neighbours, so all of them first.

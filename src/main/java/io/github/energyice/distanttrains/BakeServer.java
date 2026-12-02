@@ -9,9 +9,7 @@ import com.simibubi.create.content.trains.bogey.AbstractBogeyBlockEntity;
 import com.simibubi.create.content.trains.entity.Carriage;
 import com.simibubi.create.content.trains.entity.CarriageBogey;
 import com.simibubi.create.content.trains.entity.CarriageContraption;
-import com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
 import com.simibubi.create.content.trains.entity.Train;
-import com.simibubi.create.content.trains.graph.DimensionPalette;
 import io.github.energyice.distanttrains.DistantTrainsNetwork.CarriageId;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
@@ -28,8 +26,6 @@ import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerBossEvent;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.BossEvent;
-import net.minecraft.world.entity.EntityType;
-import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
@@ -46,7 +42,6 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 
@@ -58,8 +53,6 @@ public final class BakeServer {
     private static final Logger LOGGER = LogUtils.getLogger();
     //Vanilla's limit for a custom packet to a client is 1 MiB, leave room for the packet around the data
     private static final int MAX_CARRIAGE_BYTES = 1_000_000;
-    //Cosine between a carriage's axis and its anchors needed to tell which way round it is
-    private static final double MIN_AGREEMENT = 0.3;
 
     //What a player has been offered, and what is being sent to them
     private static final Map<UUID, Set<CarriageId>> offered = new HashMap<>();
@@ -183,7 +176,7 @@ public final class BakeServer {
     }
 
     //A carriage as compressed carriage cache data, null if it can't be sent (gone, between dimensions, too big)
-    private static byte[] pack(MinecraftServer server, CarriageId id) {
+    public static byte[] pack(MinecraftServer server, CarriageId id) {
         try {
             CompoundTag tag = carriageTag(server, id);
             if (tag == null) return null;
@@ -202,35 +195,11 @@ public final class BakeServer {
 
     //The same data CarriageCache.capture stores on the client: palette, blocks, block entity data, leading direction
     private static CompoundTag carriageTag(MinecraftServer server, CarriageId id) {
-        Train train = Create.RAILWAYS.trains.get(id.train());
-        if (train == null || id.index() < 0 || id.index() >= train.carriages.size()) return null;
-        Carriage carriage = train.carriages.get(id.index());
-        var dimensions = carriage.getPresentDimensions();
-        if (dimensions.size() != 1) return null;
-        var level = server.getLevel(dimensions.get(0));
-        var dimensional = carriage.getDimensionalIfPresent(dimensions.get(0));
-        if (level == null || dimensional == null || dimensional.rotationAnchors.either(Objects::isNull)) return null;
-
-        CarriageContraptionEntity entity = carriage.anyAvailableEntity();
-        if (entity == null) {
-            //Not loaded: a detached copy from its saved data, turned to where its anchors are now
-            CompoundTag saved = carriage.write(new DimensionPalette()).getCompound("Entity");
-            if (saved.isEmpty()) return null;
-            if (!(EntityType.create(saved, level).orElse(null) instanceof CarriageContraptionEntity detached)) return null;
-            dimensional.alignEntity(detached);
-            entity = detached;
-        }
-        if (!(entity.getContraption() instanceof CarriageContraption contraption)) return null;
-
-        //Which way round the carriage is: its assembly axis in the world against its leading direction
-        Vec3 forward = dimensional.rotationAnchors.getFirst().subtract(dimensional.rotationAnchors.getSecond());
-        Direction along = contraption.getAssemblyDirection();
-        Vec3 bogey = Vec3.atBottomCenterOf(BlockPos.ZERO);
-        Vec3 alongWorld = entity.toGlobalVector(bogey.add(Vec3.atLowerCornerOf(along.getNormal())), 1)
-                .subtract(entity.toGlobalVector(bogey, 1));
-        double agreement = alongWorld.normalize().dot(forward.normalize());
-        if (Math.abs(agreement) < MIN_AGREEMENT || Double.isNaN(agreement)) return null;
-        if (agreement < 0) along = along.getOpposite();
+        var resolved = ServerCarriage.resolve(server, id.train(), id.index());
+        if (resolved == null) return null;
+        Carriage carriage = resolved.carriage();
+        CarriageContraption contraption = resolved.contraption();
+        Direction along = resolved.forward();
 
         //Create's spawn data: block entities as their update tags, what clients receive anyway
         CompoundTag blocks = contraption.writeNBT(true).getCompound("Blocks");
