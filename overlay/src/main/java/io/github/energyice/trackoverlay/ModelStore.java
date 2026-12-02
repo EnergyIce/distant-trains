@@ -1,8 +1,8 @@
-package io.github.energyice.distanttrains.bluemap;
+package io.github.energyice.trackoverlay;
 
 import com.mojang.logging.LogUtils;
 import de.bluecolored.bluemap.api.WebApp;
-import io.github.energyice.distanttrains.CarriageModelFormat;
+import io.github.energyice.distanttrains.link.CarriageModelFormat;
 import org.slf4j.Logger;
 
 import javax.imageio.ImageIO;
@@ -23,8 +23,8 @@ import java.util.zip.CRC32;
 
 //Carriage models baked by players' clients (CarriageModelFormat), checked and rewritten here, kept in the world folder
 // and published into BlueMap's webroot for the web script:
-//   <world>/distanttrains/models/<train>-<index>.dtm
-//   <webroot>/assets/distanttrains/models/<train>-<index>.dtm
+//   <world>/bluemap_trackoverlay/models/<train>-<index>.dtm
+//   <webroot>/assets/bluemap_trackoverlay/models/<train>-<index>.dtm
 // Files are written on the worker thread, versions are read from any thread.
 final class ModelStore {
     private static final Logger LOGGER = LogUtils.getLogger();

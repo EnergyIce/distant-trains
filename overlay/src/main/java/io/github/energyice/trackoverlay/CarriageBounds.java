@@ -1,9 +1,9 @@
-package io.github.energyice.distanttrains.bluemap;
+package io.github.energyice.trackoverlay;
 
 import com.simibubi.create.content.contraptions.actors.seat.SeatBlock;
 import com.simibubi.create.content.trains.bogey.AbstractBogeyBlock;
 import com.simibubi.create.content.trains.entity.Train;
-import io.github.energyice.distanttrains.ServerCarriage;
+import io.github.energyice.distanttrains.link.ServerCarriage;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.core.registries.BuiltInRegistries;

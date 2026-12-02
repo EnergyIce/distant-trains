@@ -1,6 +1,7 @@
 package io.github.energyice.distanttrains;
 
 import com.mojang.blaze3d.systems.RenderSystem;
+import io.github.energyice.distanttrains.link.CarriageData;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.PoseStack;
@@ -80,7 +81,7 @@ final class CarriageCache {
     //2: with block entity data. 3: orientation only taken from settled entities (some format 2 files face the wrong
     // way). Older files are ignored, those carriages show as boxes until seen again.
     // 4: block entities from Create's client contraption, bogeys with the train's bogey data.
-    static final int FORMAT = 4;
+    static final int FORMAT = CarriageData.FORMAT;
     //Ticks a carriage entity exists before it's captured: Create aligns it to its track after it loads
     private static final int SETTLE_TICKS = 20;
     //Cosine between the carriage's axis and the train map's direction needed to tell which way round it is (60°)

@@ -1,0 +1,36 @@
+modLoader = "javafml"
+loaderVersion = "[47,)"
+license = "MIT"
+issueTrackerURL = "https://github.com/EnergyIce/distant-trains/issues"
+
+[[mods]]
+modId = "distanttrains_link"
+version = "${file.jarVersion}"
+displayName = "Distant Trains Link"
+authors = "EnergyIce"
+# Only used where both sides have it, never needed on the other side
+displayTest = "IGNORE_ALL_VERSION"
+description = '''
+What Distant Trains and BlueMap Create Track Overlay share: carriage models baked by players' clients for the server's map. Comes inside both mods.
+'''
+
+[[dependencies.distanttrains_link]]
+modId = "forge"
+mandatory = true
+versionRange = "[47,)"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.distanttrains_link]]
+modId = "minecraft"
+mandatory = true
+versionRange = "[1.20.1,1.20.2)"
+ordering = "NONE"
+side = "BOTH"
+
+[[dependencies.distanttrains_link]]
+modId = "create"
+mandatory = true
+versionRange = "[6.0.0,)"
+ordering = "AFTER"
+side = "BOTH"

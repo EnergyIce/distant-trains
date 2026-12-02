@@ -1,8 +1,8 @@
-package io.github.energyice.distanttrains;
+package io.github.energyice.distanttrains.link;
 
 //Create's 16 train map colours (Train.mapColorIndex, picked in the station screen), sampled from
 // textures/gui/trainmap_sprite_sheet.png: the sprite's wall colour and its outline colour. Shared by the client
-// renderer and the BlueMap integration on the server.
+// Distant Trains' renderer and the BlueMap overlay.
 public final class MapColours {
     public static final int[] WALLS = {0x696A6A, 0x8E6348, 0x67BF31, 0x3D6EBD, 0x303036, 0xB63A3A, 0x23853F, 0xA558C0,
             0x4A555A, 0xEC9E37, 0x22AFAF, 0xDF68BD, 0x8A8A83, 0xE0B73E, 0x44C0D0, 0xF9B3BF};

@@ -1,4 +1,4 @@
-package io.github.energyice.distanttrains;
+package io.github.energyice.distanttrains.link;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;

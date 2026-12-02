@@ -1,4 +1,4 @@
-package io.github.energyice.distanttrains.bluemap;
+package io.github.energyice.trackoverlay;
 
 import com.simibubi.create.Create;
 import com.simibubi.create.content.trains.entity.TravellingPoint;
@@ -8,7 +8,7 @@ import com.simibubi.create.content.trains.graph.TrackGraph;
 import com.simibubi.create.content.trains.graph.TrackNode;
 import com.simibubi.create.content.trains.graph.TrackNodeLocation;
 import com.simibubi.create.content.trains.station.GlobalStation;
-import io.github.energyice.distanttrains.MapColours;
+import io.github.energyice.distanttrains.link.MapColours;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.world.level.Level;

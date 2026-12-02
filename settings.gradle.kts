@@ -10,3 +10,7 @@ plugins {
 }
 
 rootProject.name = "distant-trains"
+//Shared by both mods below, bundled inside each of them
+include("link")
+//The BlueMap overlay, a server mod of its own
+include("overlay")

@@ -11,6 +11,7 @@ import com.mojang.blaze3d.vertex.VertexFormat;
 import com.simibubi.create.CreateClient;
 import com.simibubi.create.compat.trainmap.TrainMapSyncClient;
 import com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
+import io.github.energyice.distanttrains.link.MapColours;
 import net.minecraft.Util;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;

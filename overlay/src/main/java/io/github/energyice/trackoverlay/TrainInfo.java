@@ -1,4 +1,4 @@
-package io.github.energyice.distanttrains.bluemap;
+package io.github.energyice.trackoverlay;
 
 import com.mojang.authlib.GameProfile;
 import com.simibubi.create.Create;

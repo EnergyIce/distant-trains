@@ -1,11 +1,10 @@
-package io.github.energyice.distanttrains.bluemap;
+package io.github.energyice.trackoverlay;
 
 import com.google.gson.stream.JsonWriter;
 import com.simibubi.create.Create;
 import de.bluecolored.bluemap.api.BlueMapMap;
 import de.bluecolored.bluemap.api.WebApp;
-import io.github.energyice.distanttrains.DistantTrains;
-import io.github.energyice.distanttrains.MapColours;
+import io.github.energyice.distanttrains.link.MapColours;
 
 import javax.imageio.ImageIO;
 import java.awt.image.BufferedImage;
@@ -20,15 +19,15 @@ import java.nio.file.StandardCopyOption;
 import java.util.List;
 
 //What BlueMap's web app gets from us, in its webroot:
-//  assets/distanttrains/distanttrains.js            the map layers, registered with the web app
-//  assets/distanttrains/trainmap_sprite_sheet.png   Create's train map art, copied from Create
-//  assets/distanttrains/widgets.png                 Create's gui sheet: the train map's signal sign and station arrows
-//  assets/distanttrains/blank.png                   invisible marker icon for trains and stations (the script draws them)
-//  assets/distanttrains/data/<map>/tracks.json      track runs and style, rewritten when they change
-//  assets/distanttrains/data/<map>/live.json        trains and stations, rewritten every update
-//  assets/distanttrains/models/                     carriage models baked by players' clients (ModelStore)
+//  assets/bluemap_trackoverlay/trackoverlay.js            the map layers, registered with the web app
+//  assets/bluemap_trackoverlay/trainmap_sprite_sheet.png   Create's train map art, copied from Create
+//  assets/bluemap_trackoverlay/widgets.png                 Create's gui sheet: the train map's signal sign and station arrows
+//  assets/bluemap_trackoverlay/blank.png                   invisible marker icon for trains and stations (the script draws them)
+//  assets/bluemap_trackoverlay/data/<map>/tracks.json      track runs and style, rewritten when they change
+//  assets/bluemap_trackoverlay/data/<map>/live.json        trains and stations, rewritten every update
+//  assets/bluemap_trackoverlay/models/                     carriage models baked by players' clients (ModelStore)
 final class WebData {
-    static final String ASSETS = "assets/distanttrains/";
+    static final String ASSETS = "assets/bluemap_trackoverlay/";
     private static final int FORMAT = 1;
 
     private WebData() {}
@@ -36,13 +35,13 @@ final class WebData {
     static void install(WebApp webApp, String version) throws IOException {
         Path dir = webApp.getWebRoot().resolve(ASSETS);
         Files.createDirectories(dir);
-        copy(WebData.class, "/assets/" + DistantTrains.MOD_ID + "/web/distanttrains.js", dir.resolve("distanttrains.js"));
+        copy(WebData.class, "/assets/" + TrackOverlay.MOD_ID + "/web/trackoverlay.js", dir.resolve("trackoverlay.js"));
         copy(Create.class, "/assets/create/textures/gui/trainmap_sprite_sheet.png", dir.resolve("trainmap_sprite_sheet.png"));
         copy(Create.class, "/assets/create/textures/gui/widgets.png", dir.resolve("widgets.png"));
         ImageIO.write(new BufferedImage(1, 1, BufferedImage.TYPE_INT_ARGB), "png", dir.resolve("blank.png").toFile());
         //The script's own hash too, so browsers fetch it again after any change, not only new versions
-        String hash = Integer.toHexString(java.util.Arrays.hashCode(Files.readAllBytes(dir.resolve("distanttrains.js"))));
-        webApp.registerScript(ASSETS + "distanttrains.js?v=" + version + "-" + hash);
+        String hash = Integer.toHexString(java.util.Arrays.hashCode(Files.readAllBytes(dir.resolve("trackoverlay.js"))));
+        webApp.registerScript(ASSETS + "trackoverlay.js?v=" + version + "-" + hash);
     }
 
     //From the jar of the mod that `owner` belongs to

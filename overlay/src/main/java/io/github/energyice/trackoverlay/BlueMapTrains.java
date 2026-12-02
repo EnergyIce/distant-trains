@@ -1,4 +1,4 @@
-package io.github.energyice.distanttrains.bluemap;
+package io.github.energyice.trackoverlay;
 
 import com.flowpowered.math.vector.Vector3d;
 import com.mojang.logging.LogUtils;
@@ -7,9 +7,7 @@ import de.bluecolored.bluemap.api.BlueMapAPI;
 import de.bluecolored.bluemap.api.BlueMapMap;
 import de.bluecolored.bluemap.api.markers.MarkerSet;
 import de.bluecolored.bluemap.api.markers.POIMarker;
-import io.github.energyice.distanttrains.DistantTrains;
-import io.github.energyice.distanttrains.DistantTrainsConfig;
-import io.github.energyice.distanttrains.DistantTrainsNetwork;
+import io.github.energyice.distanttrains.link.ModelLink;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -35,18 +33,18 @@ import java.util.function.Consumer;
 
 //Create's tracks, trains and stations on BlueMap. Reads Create's state on the server thread and hands it to a
 // worker thread, which writes the files the web app reads (WebData) and the station markers. Carriage models come
-// from players' clients (ModelUploads, ModelStore). Only loaded with BlueMap installed.
+// from players' clients with Distant Trains (ModelUploads, ModelStore).
 public final class BlueMapTrains {
     private static final Logger LOGGER = LogUtils.getLogger();
     //Marker sets: stations as markers; tracks and trains are empty sets the web script hangs its layers into, so
     // BlueMap's marker menu switches them on and off
-    private static final String TRACKS = "distanttrains-tracks", TRAINS = "distanttrains-trains", STATIONS = "distanttrains-stations";
+    private static final String TRACKS = "trackoverlay-tracks", TRAINS = "trackoverlay-trains", STATIONS = "trackoverlay-stations";
 
     private static BlueMapTrains running;
 
     private final MinecraftServer server;
     private final ExecutorService worker = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "Distant Trains BlueMap");
+        Thread thread = new Thread(runnable, "BlueMap Create Track Overlay");
         thread.setDaemon(true);
         return thread;
     });
@@ -67,20 +65,20 @@ public final class BlueMapTrains {
 
     private BlueMapTrains(MinecraftServer server) {
         this.server = server;
-        models = new ModelStore(server.getWorldPath(LevelResource.ROOT).resolve(DistantTrains.MOD_ID).resolve("models"));
+        models = new ModelStore(server.getWorldPath(LevelResource.ROOT).resolve(TrackOverlay.MOD_ID).resolve("models"));
         models.load();
     }
 
-    public static void register() {
+    static void register() {
         MinecraftForge.EVENT_BUS.addListener((ServerStartedEvent event) -> {
             running = new BlueMapTrains(event.getServer());
-            DistantTrainsNetwork.modelReceiver = running::onModelPart;
+            ModelLink.serverReceiver = running::onModelPart;
             BlueMapAPI.onEnable(running.onEnable);
             BlueMapAPI.onDisable(running.onDisable);
         });
         MinecraftForge.EVENT_BUS.addListener((ServerStoppingEvent event) -> {
             if (running == null) return;
-            DistantTrainsNetwork.modelReceiver = null;
+            ModelLink.serverReceiver = null;
             BlueMapAPI.unregisterListener(running.onEnable);
             BlueMapAPI.unregisterListener(running.onDisable);
             running.worker.shutdown();
@@ -96,7 +94,7 @@ public final class BlueMapTrains {
 
     //BlueMap (re)loaded: its maps and marker sets are new
     private void onEnable(BlueMapAPI api) {
-        String version = ModList.get().getModContainerById(DistantTrains.MOD_ID)
+        String version = ModList.get().getModContainerById(TrackOverlay.MOD_ID)
                 .map(mod -> mod.getModInfo().getVersion().toString()).orElse("0");
         worker.execute(() -> {
             try {
@@ -127,8 +125,8 @@ public final class BlueMapTrains {
     private void tick() {
         BlueMapAPI api = this.api;
         if (api == null) return;
-        var config = DistantTrainsConfig.server();
-        boolean enabled = config.bluemapEnabled.get();
+        var config = TrackOverlayConfig.server();
+        boolean enabled = config.enabled.get();
         var style = new WebData.Style(enabled && config.flatView.get(), enabled && config.view3d.get(),
                 config.trackWidth.getF(), config.trackHeight.getF());
         if (enabled && config.measureCarriages.get()) bounds.tick(server, config.measurePerTick.get());
@@ -197,7 +195,7 @@ public final class BlueMapTrains {
     }
 
     //A part of a carriage model from a client: a complete one is checked and stored on the worker
-    private void onModelPart(ServerPlayer player, DistantTrainsNetwork.ModelPart part) {
+    private void onModelPart(ServerPlayer player, ModelLink.ModelPart part) {
         byte[] upload = uploads.onPart(player, part);
         if (upload == null) return;
         var id = part.id();

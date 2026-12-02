@@ -1,7 +1,7 @@
 package io.github.energyice.distanttrains;
 
 import com.mojang.logging.LogUtils;
-import io.github.energyice.distanttrains.DistantTrainsNetwork.CarriageId;
+import io.github.energyice.distanttrains.link.CarriageId;
 import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;

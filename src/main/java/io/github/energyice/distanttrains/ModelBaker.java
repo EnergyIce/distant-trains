@@ -1,7 +1,8 @@
 package io.github.energyice.distanttrains;
 
 import com.mojang.logging.LogUtils;
-import io.github.energyice.distanttrains.DistantTrainsNetwork.CarriageId;
+import io.github.energyice.distanttrains.link.CarriageModelFormat;
+import io.github.energyice.distanttrains.link.ModelLink;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.event.TickEvent;
@@ -11,20 +12,20 @@ import org.slf4j.Logger;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
-import java.util.Arrays;
 
-//Client side of the server's BlueMap models: bakes the carriages the server sends, within the bake budget, and sends
-// each back as a model (CarriageExport). Always answers, also with "none", so the server can move on.
+//Client side of the BlueMap overlay's models (ModelLink in Distant Trains Link): bakes the carriages the server sends,
+// within the bake budget, and sends each back as a model (CarriageExport). Always answers, also with "none", so the
+// server can move on.
 @Mod.EventBusSubscriber(modid = DistantTrains.MOD_ID, value = Dist.CLIENT)
 final class ModelBaker {
     private static final Logger LOGGER = LogUtils.getLogger();
-    private static final ArrayDeque<DistantTrainsNetwork.BakeModel> queue = new ArrayDeque<>();
+    private static final ArrayDeque<ModelLink.BakeModel> queue = new ArrayDeque<>();
 
     private ModelBaker() {}
 
-    static void onBakeModel(DistantTrainsNetwork.BakeModel bake) {
+    static void onBakeModel(ModelLink.BakeModel bake) {
         if (DistantTrainsConfig.client().bakeForServer.get()) queue.add(bake);
-        else reply(bake.id(), null);
+        else ModelLink.reply(bake.id(), null);
     }
 
     @SubscribeEvent
@@ -42,22 +43,11 @@ final class ModelBaker {
         } catch (IOException | RuntimeException e) {
             LOGGER.warn("Couldn't bake carriage {} of train {} for the server's map", bake.id().index(), bake.id().train(), e);
         }
-        reply(bake.id(), model);
+        ModelLink.reply(bake.id(), model);
     }
 
     @SubscribeEvent
     public static void onLogout(ClientPlayerNetworkEvent.LoggingOut event) {
         queue.clear();
-    }
-
-    private static void reply(CarriageId id, byte[] model) {
-        if (model == null) {
-            DistantTrainsNetwork.CHANNEL.sendToServer(new DistantTrainsNetwork.ModelPart(id, 0, 0, new byte[0]));
-            return;
-        }
-        for (int offset = 0; offset < model.length; offset += DistantTrainsNetwork.MODEL_PART) {
-            byte[] part = Arrays.copyOfRange(model, offset, Math.min(model.length, offset + DistantTrainsNetwork.MODEL_PART));
-            DistantTrainsNetwork.CHANNEL.sendToServer(new DistantTrainsNetwork.ModelPart(id, model.length, offset, part));
-        }
     }
 }
