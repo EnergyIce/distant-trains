@@ -64,6 +64,7 @@ Carriages you see up close, or receive through `/distanttrains bake`, are stored
 
 - Shaderpacks (Oculus) are untested.
 - Parts drawn by block entity renderers (bogeys, sliding doors) are frozen in place in the detailed models.
+- Armourer's Workshop skins only show on the real carriages up close, not in any detail level: AW draws them through its own render pipeline, which can't be recorded. Its invisible skin blocks (often used as hitboxes for floating text and logos) are left out of the detail levels.
 - The Voxy integration is made for the [1.20.1 Forge backport](https://github.com/EnergyIce/voxy). If it doesn't recognise a Voxy build, it logs one warning and turns itself off; trains then show without fog and range limit.
 - Distant Horizons isn't supported yet.
 
