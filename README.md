@@ -22,6 +22,7 @@ It works on any server running Create, with nothing installed on the server: the
 - **Copycats and Framed Blocks** show the block they imitate, Steam 'n' Rails bogeys their style.
 - **Voxy support** ([1.20.1 Forge backport](https://github.com/EnergyIce/voxy)): trains fade into Voxy's distance fog like its terrain, are hidden past its LOD range and are hidden behind distant LOD hills. This goes through reflection only, the mod contains no Voxy code and runs fine without it.
 - **Optional server part**: `/distanttrains bake` sends every carriage on the network to your client, so you get detailed LODs of trains you have never been near.
+- **BlueMap integration** on servers running [BlueMap](https://bluemap.bluecolored.de/): Create's tracks, trains and stations on the web map, with carriages in full detail up close. See [BlueMap](#bluemap).
 - **Settings in Create's style**, with Create's config screen.
 
 ## Requirements
@@ -35,7 +36,25 @@ Optional: [Voxy for Forge 1.20.1](https://github.com/EnergyIce/voxy) for LOD ter
 
 Put the jar into the `mods` folder of your client. That's all you need on any server running Create.
 
-To use `/distanttrains bake`, the server needs the same jar too. Either side works without the other; the extra network channel is only used when both have the mod. In singleplayer it is always available.
+To use `/distanttrains bake` or the BlueMap integration, the server needs the same jar too. For full-detail carriages on BlueMap, at least one player with the jar has to be online now and then. Either side works without the other; the extra network channel is only used when both have the mod. In singleplayer it is always available.
+
+## BlueMap
+
+With Distant Trains and BlueMap 5 both installed on the server, BlueMap's web map shows Create's railways. Nothing needs setting up; it starts with BlueMap.
+
+- **Flat view**: Create's own train map style. Tracks are white lines with a black border, and trains are Create's map sprites in their map colours, one pixel per block. Trains waiting at a signal get Create's signal sign.
+- **3D views**: tracks are white bars with black borders, across the whole map, not only in BlueMap's high-detail area. Carriages are boxes in the train's map colour, sized to their real blocks, with a small gap between carriages.
+- **Full-detail carriages**: inside BlueMap's high-detail area, carriages show their real blocks the way the game draws them, including bogeys, doors and copycats. Players' clients with Distant Trains bake them (see below).
+- **Stations** are Create's station arrows, one pixel per block, turned the way the station faces.
+- **Hovering** a train shows what Create's map shows about it (name, owner, destination, signal and fuel state, warnings), in BlueMap's label style. Hovering a station shows its name.
+- **Search**: trains and stations are listed in BlueMap's marker menu and found by its search.
+- The marker menu switches tracks, trains and stations on and off separately.
+
+### Full-detail carriages
+
+The server can't draw blocks itself, so it asks players' clients. When a player with Distant Trains is online, the server sends their client one carriage's blocks at a time. The client bakes the carriage as it would draw it up close and sends the model back. Nobody needs to be near the trains, and it runs within the client's `bakesPerSecond` budget. Each carriage is baked once and stored in `<world>/distanttrains/models/`, so it survives restarts. Carriages without a model yet stay boxes.
+
+The server checks every model it receives before it goes on the map: sizes and numbers must be in range, and the texture must be a real PNG, which the server re-encodes so only its pixels are published. It can't check that a model really looks like the carriage. On a public server, set `modelPermissionLevel` so that only players you trust are asked. Players can opt out with `bakeModelsForServer` in their client config.
 
 ## Server command
 
@@ -51,8 +70,8 @@ Carriages are sent the way Create sends them to players standing next to the tra
 
 Open the settings through the Config button in the mod list, or edit the files:
 
-- `config/distanttrains-client.toml`: everything about drawing trains: the detail level limits, dots and boxes, smoothing and handover timing, the Voxy integration and the carriage cache.
-- `<world>/serverconfig/distanttrains-server.toml`: permission level and pace of `/distanttrains bake`.
+- `config/distanttrains-client.toml`: everything about drawing trains: the detail level limits, dots and boxes, smoothing and handover timing, the Voxy integration, the carriage cache, and whether to bake carriages for the server's BlueMap.
+- `<world>/serverconfig/distanttrains-server.toml`: permission level and pace of `/distanttrains bake`, and the BlueMap integration: flat and 3D views, stations, update rates, track size, carriage measuring, full-detail carriages and who may send their models.
 
 Changes apply immediately.
 
@@ -67,6 +86,7 @@ Carriages you see up close, or receive through `/distanttrains bake`, are stored
 - Armourer's Workshop skins only show on the real carriages up close, not in any detail level: AW draws them through its own render pipeline, which can't be recorded. Its invisible skin blocks (often used as hitboxes for floating text and logos) are left out of the detail levels.
 - The Voxy integration is made for the [1.20.1 Forge backport](https://github.com/EnergyIce/voxy). If it doesn't recognise a Voxy build, it logs one warning and turns itself off; trains then show without fog and range limit.
 - Distant Horizons isn't supported yet.
+- On BlueMap, full-detail carriages only show in its high-detail area; further out they are boxes. Parts drawn by block entity renderers are frozen there too.
 
 ## Building
 
@@ -74,8 +94,8 @@ Carriages you see up close, or receive through `/distanttrains bake`, are stored
 ./gradlew build
 ```
 
-The jar ends up in `build/libs/`. The Gradle wrapper sets up Java 17 by itself.
+The jar ends up in `build/libs/`. The Gradle wrapper sets up the JDKs by itself: the mod targets Java 17, but it is compiled with a Java 21 compiler because BlueMap's classes are Java 21.
 
 ## License
 
-[MIT](LICENSE). This covers Distant Trains' own code only; Create, Voxy, Forge and Minecraft keep their own licenses.
+[MIT](LICENSE). This covers Distant Trains' own code only; Create, Voxy, BlueMap, Forge and Minecraft keep their own licenses.
