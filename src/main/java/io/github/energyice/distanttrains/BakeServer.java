@@ -2,25 +2,12 @@ package io.github.energyice.distanttrains;
 
 import com.mojang.brigadier.context.CommandContext;
 import com.mojang.brigadier.exceptions.CommandSyntaxException;
-import com.mojang.logging.LogUtils;
 import com.simibubi.create.Create;
-import com.simibubi.create.content.trains.bogey.AbstractBogeyBlock;
-import com.simibubi.create.content.trains.bogey.AbstractBogeyBlockEntity;
-import com.simibubi.create.content.trains.entity.Carriage;
-import com.simibubi.create.content.trains.entity.CarriageBogey;
-import com.simibubi.create.content.trains.entity.CarriageContraption;
 import com.simibubi.create.content.trains.entity.Train;
-import io.github.energyice.distanttrains.DistantTrainsNetwork.CarriageId;
+import io.github.energyice.distanttrains.link.CarriageData;
+import io.github.energyice.distanttrains.link.CarriageId;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
-import net.minecraft.core.BlockPos;
-import net.minecraft.core.Direction;
-import net.minecraft.core.registries.BuiltInRegistries;
-import net.minecraft.nbt.CompoundTag;
-import net.minecraft.nbt.ListTag;
-import net.minecraft.nbt.NbtIo;
-import net.minecraft.nbt.NbtUtils;
-import net.minecraft.nbt.Tag;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerBossEvent;
@@ -31,10 +18,7 @@ import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.player.PlayerEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
-import org.slf4j.Logger;
 
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -47,13 +31,10 @@ import java.util.UUID;
 
 //Server side of /distanttrains bake: offers every carriage on the rail network to the player, then sends the ones the
 // player's client asks for, a few per tick, with a boss bar for progress. Each carriage goes out as Create's own
-// spawn data (what any player walking up to the train receives), converted to the client's carriage cache format.
+// spawn data (what any player walking up to the train receives), converted to the client's carriage cache format
+// (CarriageData in Distant Trains Link).
 @Mod.EventBusSubscriber(modid = DistantTrains.MOD_ID)
 public final class BakeServer {
-    private static final Logger LOGGER = LogUtils.getLogger();
-    //Vanilla's limit for a custom packet to a client is 1 MiB, leave room for the packet around the data
-    private static final int MAX_CARRIAGE_BYTES = 1_000_000;
-
     //What a player has been offered, and what is being sent to them
     private static final Map<UUID, Set<CarriageId>> offered = new HashMap<>();
     private static final Map<UUID, Job> jobs = new HashMap<>();
@@ -149,7 +130,7 @@ public final class BakeServer {
             }
             for (int n = 0; n < perTick && !job.queue.isEmpty(); n++) {
                 CarriageId id = job.queue.poll();
-                byte[] data = pack(server, id);
+                byte[] data = CarriageData.pack(server, id);
                 if (data == null) {
                     job.skipped++;
                     continue;
@@ -173,73 +154,5 @@ public final class BakeServer {
         offered.remove(event.getEntity().getUUID());
         Job job = jobs.remove(event.getEntity().getUUID());
         if (job != null) job.bar.removeAllPlayers();
-    }
-
-    //A carriage as compressed carriage cache data, null if it can't be sent (gone, between dimensions, too big)
-    public static byte[] pack(MinecraftServer server, CarriageId id) {
-        try {
-            CompoundTag tag = carriageTag(server, id);
-            if (tag == null) return null;
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            NbtIo.writeCompressed(tag, bytes);
-            if (bytes.size() > MAX_CARRIAGE_BYTES) {
-                LOGGER.warn("Carriage {} of train {} is too big to send ({} bytes)", id.index(), id.train(), bytes.size());
-                return null;
-            }
-            return bytes.toByteArray();
-        } catch (IOException | RuntimeException e) {
-            LOGGER.warn("Couldn't send carriage {} of train {}", id.index(), id.train(), e);
-            return null;
-        }
-    }
-
-    //The same data CarriageCache.capture stores on the client: palette, blocks, block entity data, leading direction
-    private static CompoundTag carriageTag(MinecraftServer server, CarriageId id) {
-        var resolved = ServerCarriage.resolve(server, id.train(), id.index());
-        if (resolved == null) return null;
-        Carriage carriage = resolved.carriage();
-        CarriageContraption contraption = resolved.contraption();
-        Direction along = resolved.forward();
-
-        //Create's spawn data: block entities as their update tags, what clients receive anyway
-        CompoundTag blocks = contraption.writeNBT(true).getCompound("Blocks");
-        ListTag palette = blocks.getList("Palette", Tag.TAG_COMPOUND);
-        ListTag blockList = blocks.getList("BlockList", Tag.TAG_COMPOUND);
-        if (blockList.isEmpty()) return null;
-
-        CompoundTag tag = new CompoundTag();
-        tag.putInt("format", CarriageCache.FORMAT);
-        tag.putInt("forward", along.get3DDataValue());
-        tag.put("palette", palette.copy());
-        long[] positions = new long[blockList.size()];
-        int[] states = new int[blockList.size()];
-        ListTag entities = new ListTag();
-        var blockLookup = BuiltInRegistries.BLOCK.asLookup();
-        for (int i = 0; i < blockList.size(); i++) {
-            CompoundTag block = blockList.getCompound(i);
-            positions[i] = block.getLong("Pos");
-            states[i] = block.getInt("State");
-            CompoundTag data = block.contains("Data", Tag.TAG_COMPOUND) ? block.getCompound("Data").copy() : null;
-            //Bogeys show the train's own bogey data, like on the client
-            if (states[i] >= 0 && states[i] < palette.size()
-                    && NbtUtils.readBlockState(blockLookup, palette.getCompound(states[i])).getBlock() instanceof AbstractBogeyBlock<?>) {
-                CarriageBogey carriageBogey = positions[i] == BlockPos.ZERO.asLong() ? carriage.leadingBogey() : carriage.trailingBogey();
-                if (carriageBogey != null && carriageBogey.bogeyData != null) {
-                    if (data == null) data = new CompoundTag();
-                    data.put(AbstractBogeyBlockEntity.BOGEY_DATA_KEY, carriageBogey.bogeyData.copy());
-                }
-            }
-            if (data == null) continue;
-            CompoundTag entry = new CompoundTag();
-            entry.putLong("pos", positions[i]);
-            entry.put("data", data);
-            //Update tags go through the client update path when restored, "Legacy" blocks carry their saved data
-            entry.putBoolean("update", !block.contains("Legacy"));
-            entities.add(entry);
-        }
-        tag.putLongArray("blocks", positions);
-        tag.putIntArray("states", states);
-        tag.put("entities", entities);
-        return tag;
     }
 }

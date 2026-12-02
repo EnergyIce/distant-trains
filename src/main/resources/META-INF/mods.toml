@@ -13,6 +13,7 @@ displayTest = "IGNORE_ALL_VERSION"
 description = '''
 Shows Create trains beyond your render distance, using the train positions Create already syncs for its map integrations.
 Optional on the server: /distanttrains bake sends every train's carriages to your client for detailed LODs.
+Bakes carriages in full detail for servers running BlueMap Create Track Overlay.
 '''
 
 [[dependencies.distanttrains]]
@@ -35,3 +36,10 @@ mandatory = true
 versionRange = "[6.0.0,)"
 ordering = "AFTER"
 side = "CLIENT"
+
+[[dependencies.distanttrains]]
+modId = "distanttrains_link"
+mandatory = true
+versionRange = "[1.0.0,)"
+ordering = "AFTER"
+side = "BOTH"

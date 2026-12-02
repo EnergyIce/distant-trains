@@ -1,4 +1,4 @@
-package io.github.energyice.distanttrains;
+package io.github.energyice.distanttrains.link;
 
 import com.simibubi.create.Create;
 import com.simibubi.create.content.trains.entity.Carriage;
@@ -17,7 +17,7 @@ import java.util.Objects;
 import java.util.UUID;
 
 //A carriage's blocks on the server, whether its entity is loaded or not, and which way round they are: shared by
-// /distanttrains bake and the BlueMap integration. Server thread only.
+// Distant Trains' /distanttrains bake and the BlueMap overlay. Server thread only.
 public final class ServerCarriage {
     //Cosine between a carriage's axis and its anchors needed to tell which way round it is
     private static final double MIN_AGREEMENT = 0.3;

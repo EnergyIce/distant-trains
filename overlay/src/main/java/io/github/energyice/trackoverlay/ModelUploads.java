@@ -1,10 +1,10 @@
-package io.github.energyice.distanttrains.bluemap;
+package io.github.energyice.trackoverlay;
 
 import com.simibubi.create.Create;
-import io.github.energyice.distanttrains.BakeServer;
-import io.github.energyice.distanttrains.CarriageModelFormat;
-import io.github.energyice.distanttrains.DistantTrainsNetwork;
-import io.github.energyice.distanttrains.DistantTrainsNetwork.CarriageId;
+import io.github.energyice.distanttrains.link.CarriageData;
+import io.github.energyice.distanttrains.link.CarriageModelFormat;
+import io.github.energyice.distanttrains.link.ModelLink;
+import io.github.energyice.distanttrains.link.CarriageId;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 
@@ -53,7 +53,7 @@ final class ModelUploads {
 
         var free = new ArrayDeque<ServerPlayer>();
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            if (!pending.containsKey(player.getUUID()) && player.hasPermissions(permission) && DistantTrainsNetwork.present(player)) {
+            if (!pending.containsKey(player.getUUID()) && player.hasPermissions(permission) && ModelLink.present(player)) {
                 free.add(player);
             }
         }
@@ -64,14 +64,14 @@ final class ModelUploads {
             for (int i = 0; i < train.carriages.size() && !free.isEmpty(); i++) {
                 var id = new CarriageId(train.id, i);
                 if (store.has(train.id.toString(), i) || busy.contains(id) || failed.containsKey(id)) continue;
-                byte[] carriage = BakeServer.pack(server, id);
+                byte[] carriage = CarriageData.pack(server, id);
                 if (carriage == null) {
                     failed.put(id, ticks + RETRY);
                     continue;
                 }
                 ServerPlayer player = free.poll();
                 pending.put(player.getUUID(), new Pending(id, ticks + TIMEOUT));
-                DistantTrainsNetwork.send(player, new DistantTrainsNetwork.BakeModel(id, carriage));
+                ModelLink.send(player, new ModelLink.BakeModel(id, carriage));
             }
             if (free.isEmpty()) return;
         }
@@ -79,7 +79,7 @@ final class ModelUploads {
 
     //A part from a client. Returns the whole upload once complete, for checking (then call checked), else null.
     // Parts that weren't asked for, out of order, or beyond the size limit end the upload.
-    byte[] onPart(ServerPlayer player, DistantTrainsNetwork.ModelPart part) {
+    byte[] onPart(ServerPlayer player, ModelLink.ModelPart part) {
         Pending upload = pending.get(player.getUUID());
         if (upload == null || !upload.id.equals(part.id())) return null;
         int received = upload.data.size();

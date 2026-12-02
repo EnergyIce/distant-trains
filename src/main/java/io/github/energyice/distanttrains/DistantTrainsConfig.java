@@ -62,38 +62,6 @@ public final class DistantTrainsConfig {
         public final ConfigInt perTick = i(2, 1, 32, "carriagesPerTick",
                 "Carriages sent per player and tick. Lower spreads the work and traffic of big networks over more time.");
 
-        public final ConfigGroup bluemap = group(0, "bluemap",
-                "Create's tracks, trains and stations on BlueMap. Only active when BlueMap is installed on the server.");
-        public final ConfigBool bluemapEnabled = b(true, "enabled",
-                "Show tracks, trains and stations on BlueMap.");
-        public final ConfigBool flatView = b(true, "flatView",
-                "In BlueMap's flat view: tracks and trains in the style of Create's train map.");
-        public final ConfigBool view3d = b(true, "view3d",
-                "In BlueMap's 3D views: tracks as white bars and trains as boxes in their map colour.");
-        public final ConfigBool stations = b(true, "stations",
-                "Station markers with their name.");
-        public final ConfigInt trainTicks = i(20, 1, 200, "trainUpdateTicks",
-                "Ticks between train position updates for the map.");
-        public final ConfigInt trackTicks = i(100, 20, 6000, "trackCheckTicks",
-                "Ticks between checks whether the track network changed.");
-        public final ConfigFloat curveSpacing = f(1, 0.25f, 8, "curveSampleSpacing",
-                "Blocks between points along curved track. Lower is smoother and bigger.");
-        public final ConfigFloat trackWidth = f(2, 0.25f, 8, "trackWidth",
-                "Width of the track bars in the 3D views, in blocks.");
-        public final ConfigFloat trackHeight = f(0.5f, 0.05f, 4, "trackHeight",
-                "Height of the track bars in the 3D views, in blocks.");
-        public final ConfigBool measureCarriages = b(true, "measureCarriages",
-                "Size each carriage's box in the 3D views by its real blocks, measured once per carriage.",
-                "Without it every carriage gets the same size.");
-        public final ConfigInt measurePerTick = i(2, 1, 32, "carriagesMeasuredPerTick",
-                "Carriages measured per tick, the first ones after a start take a moment each.");
-        public final ConfigBool fullDetail = b(true, "fullDetail",
-                "In BlueMap's high-detail area of the 3D views, draw carriages with their real blocks instead of boxes.",
-                "Baked once per carriage by a player's client with Distant Trains, the way it draws them in game.");
-        public final ConfigInt modelPermission = i(0, 0, 4, "modelPermissionLevel",
-                "Permission level a player needs for the server to take carriage models from their client.",
-                "Models show on the public map as sent: raise this if you don't trust every player with the mod.");
-
         @Override
         public String getName() {
             return "server";
@@ -166,7 +134,7 @@ public final class DistantTrainsConfig {
                 "which matters most when joining a world while an LOD mod loads its terrain too.");
 
         public final ConfigGroup server = group(1, "server",
-                "Helping a server that runs Distant Trains with BlueMap.");
+                "Helping a server that runs BlueMap Create Track Overlay.");
         public final ConfigBool bakeForServer = b(true, "bakeModelsForServer",
                 "Bake carriages the server asks for and send them back, so its BlueMap shows trains with their real blocks.",
                 "The server sends the blocks, nobody has to be near the trains. Each one costs about as much as a model above.");

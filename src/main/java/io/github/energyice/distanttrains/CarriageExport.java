@@ -7,6 +7,7 @@ import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.blaze3d.vertex.VertexFormatElement;
+import io.github.energyice.distanttrains.link.CarriageModelFormat;
 import io.github.energyice.distanttrains.mixin.CompositeRenderTypeAccessor;
 import io.github.energyice.distanttrains.mixin.CompositeStateAccessor;
 import io.github.energyice.distanttrains.mixin.TextureStateAccessor;
@@ -29,7 +30,7 @@ import java.util.List;
 import java.util.Map;
 
 //A carriage baked exactly as the client draws it up close (block models, copycats, block entity renderers such as
-// bogeys and doors), exported for the server's BlueMap integration in CarriageModelFormat: the quads in the carriage's
+// bogeys and doors), exported for the server's BlueMap overlay in CarriageModelFormat: the quads in the carriage's
 // frame and the parts of the textures they use packed into one sheet. Render thread.
 final class CarriageExport {
     //Textures that aren't atlases (entity textures of block entity renderers) are copied whole, up to this size
