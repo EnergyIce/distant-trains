@@ -2,6 +2,7 @@ package io.github.energyice.distanttrains;
 
 import com.mojang.logging.LogUtils;
 import io.github.energyice.distanttrains.DistantTrainsNetwork.CarriageId;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.nbt.NbtAccounter;
 import net.minecraft.nbt.NbtIo;
 import org.slf4j.Logger;
@@ -28,11 +29,15 @@ final class BakeClient {
         DistantTrainsNetwork.CHANNEL.sendToServer(new DistantTrainsNetwork.Request(wanted));
     }
 
+    //A carriage as the server sends it, see BakeServer.pack
+    static CompoundTag read(byte[] data) throws IOException {
+        return NbtIo.read(new DataInputStream(new BufferedInputStream(new GZIPInputStream(new ByteArrayInputStream(data)))),
+                new NbtAccounter(MAX_CARRIAGE_SIZE));
+    }
+
     static void onCarriage(DistantTrainsNetwork.Carriage carriage) {
         try {
-            var tag = NbtIo.read(new DataInputStream(new BufferedInputStream(new GZIPInputStream(new ByteArrayInputStream(carriage.data())))),
-                    new NbtAccounter(MAX_CARRIAGE_SIZE));
-            CarriageCache.store(carriage.id().train(), carriage.id().index(), tag);
+            CarriageCache.store(carriage.id().train(), carriage.id().index(), read(carriage.data()));
         } catch (IOException | RuntimeException e) {
             LOGGER.warn("Couldn't read carriage {} of train {} from the server", carriage.id().index(), carriage.id().train(), e);
         }

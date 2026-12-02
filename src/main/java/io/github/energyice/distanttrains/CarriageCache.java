@@ -69,6 +69,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.BiConsumer;
 
 //Create only sends a carriage's blocks while its entity is loaded. Each carriage seen once is stored on disk
 // (.minecraft/distanttrains/carriages/<train>-<index>.nbt) and baked into GPU buffers of its real block models, for
@@ -219,7 +220,7 @@ final class CarriageCache {
         bakeBudget = Math.min(perSecond, bakeBudget + seconds * perSecond);
     }
 
-    private static boolean takeBake() {
+    static boolean takeBake() {
         if (bakeBudget < 1) return false;
         bakeBudget--;
         return true;
@@ -433,8 +434,25 @@ final class CarriageCache {
 
     //A stored carriage ready to draw: its blocks and block entities restored, the analysis for the lower levels
     // started. Full detail is baked later, only if needed (Model.fullDetail).
+    //A stored carriage's blocks, ready to bake: as a level, with the middle of its bogeys and its leading direction
+    record Parsed(CarriageLevel level, Vec3 origin, Direction forward) {}
+
     private static Model prepare(CompoundTag tag) {
-        if (tag.getInt("format") != FORMAT) return NONE;
+        Parsed parsed = parse(tag);
+        if (parsed == null) return NONE;
+        var level = parsed.level();
+        var parts = shellParts(level.blocks(), level.entities(), level, parsed.origin(), parsed.forward());
+        var analysis = CompletableFuture.supplyAsync(() -> CarriageShell.build(parts), analysisThread)
+                .exceptionally(e -> {
+                    warnOnce("Couldn't work out the lower detail levels of", "a carriage", e);
+                    return null;
+                });
+        return new Model(parsed.origin(), parsed.forward(), level, analysis);
+    }
+
+    //null for data of another format or without blocks
+    static Parsed parse(CompoundTag tag) {
+        if (tag.getInt("format") != FORMAT) return null;
         var blockLookup = BuiltInRegistries.BLOCK.asLookup();
         ListTag paletteTag = tag.getList("palette", Tag.TAG_COMPOUND);
         BlockState[] palette = new BlockState[paletteTag.size()];
@@ -458,21 +476,26 @@ final class CarriageCache {
             if (blockEntity != null) entities.put(pos, blockEntity);
         }
 
-        if (blocks.isEmpty()) return NONE;
-        var level = new CarriageLevel(blocks, entities);
-        Vec3 origin = bogeyCentre(blocks);
-        Direction forward = Direction.from3DDataValue(tag.getInt("forward"));
-        var parts = shellParts(blocks, entities, level, origin, forward);
-        var analysis = CompletableFuture.supplyAsync(() -> CarriageShell.build(parts), analysisThread)
-                .exceptionally(e -> {
-                    warnOnce("Couldn't work out the lower detail levels of", "a carriage", e);
-                    return null;
-                });
-        return new Model(origin, forward, level, analysis);
+        if (blocks.isEmpty()) return null;
+        return new Parsed(new CarriageLevel(blocks, entities), bogeyCentre(blocks), Direction.from3DDataValue(tag.getInt("forward")));
     }
 
     //The carriage's block models, as the game would tesselate them in a chunk, one buffer per render layer
     private static Map<RenderType, VertexBuffer> bakeFullDetail(CarriageLevel level) {
+        Map<RenderType, VertexBuffer> buffers = new LinkedHashMap<>();
+        record(level, (layer, rendered) -> {
+            VertexBuffer buffer = new VertexBuffer(VertexBuffer.Usage.STATIC);
+            buffer.bind();
+            buffer.upload(rendered);
+            buffers.put(layer, buffer);
+        });
+        VertexBuffer.unbind();
+        return buffers;
+    }
+
+    //Tesselates the carriage like a chunk (block models) plus a still picture of its block entity renderers, and hands
+    // each render type's vertices to output, which must upload or release them. Render thread.
+    static void record(CarriageLevel level, BiConsumer<RenderType, BufferBuilder.RenderedBuffer> output) {
         var blocks = level.blocks();
         var entities = level.entities();
         var dispatcher = Minecraft.getInstance().getBlockRenderer();
@@ -533,24 +556,19 @@ final class CarriageCache {
             pose.popPose();
         }
 
-        Map<RenderType, VertexBuffer> buffers = new LinkedHashMap<>();
         for (RenderType layer : used) {
             BufferBuilder builder = builders.get(layer);
+            BufferBuilder.RenderedBuffer rendered;
             try {
-                var rendered = builder.endOrDiscardIfEmpty();
-                if (rendered == null) continue;
-                VertexBuffer buffer = new VertexBuffer(VertexBuffer.Usage.STATIC);
-                buffer.bind();
-                buffer.upload(rendered);
-                buffers.put(layer, buffer);
+                rendered = builder.endOrDiscardIfEmpty();
             } catch (RuntimeException e) {
                 //A renderer that failed halfway left an unfinished vertex behind, drop that render type
                 warnOnce("Dropped an unfinished render type of carriage models:", layer, e);
                 if (builder.building()) builder.discard();
+                continue;
             }
+            if (rendered != null) output.accept(layer, rendered);
         }
-        VertexBuffer.unbind();
-        return buffers;
     }
 
     //What makes up a carriage's outside for its lower detail levels: each block's real shape (copycat panels and
@@ -696,7 +714,7 @@ final class CarriageCache {
 
     //The carriage's blocks as a tiny world for the block renderer: neighbours for face culling and ambient
     // occlusion, full daylight (no light data out there), tints from the biome around the player.
-    private record CarriageLevel(Map<BlockPos, BlockState> blocks, Map<BlockPos, BlockEntity> entities) implements BlockAndTintGetter {
+    record CarriageLevel(Map<BlockPos, BlockState> blocks, Map<BlockPos, BlockEntity> entities) implements BlockAndTintGetter {
         @Override
         public BlockState getBlockState(BlockPos pos) {
             return blocks.getOrDefault(pos, Blocks.AIR.defaultBlockState());
