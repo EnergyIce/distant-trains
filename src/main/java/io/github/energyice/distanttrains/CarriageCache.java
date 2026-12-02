@@ -66,6 +66,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 //Create only sends a carriage's blocks while its entity is loaded. Each carriage seen once is stored on disk
 // (.minecraft/distanttrains/carriages/<train>-<index>.nbt) and baked into GPU buffers of its real block models, for
@@ -81,13 +83,11 @@ final class CarriageCache {
     private static final int SETTLE_TICKS = 20;
     //Cosine between the carriage's axis and the train map's direction needed to tell which way round it is (60°)
     private static final double MIN_AGREEMENT = 0.5;
-    private static final Model NONE = new Model(Vec3.ZERO, Direction.NORTH, Map.of(), null);
+    private static final Model NONE = new Model(Vec3.ZERO, Direction.NORTH, null, null);
     //Packed light for everything baked: full sky light, no block light. No light data exists out there.
     private static final int DAYLIGHT = LightTexture.pack(0, 15);
     //Mixed into a block's colour as far as its texture is see-through, so glass reads as a dark window
     private static final int WINDOW = 0x2E3A46;
-    //Lower detail levels are uploaded from their background analysis, spread over frames
-    private static final int SHELL_UPLOADS_PER_FRAME = 1;
     private static final BufferBuilder shellBuilder = new BufferBuilder(256);
 
     //buffers: L0, the carriage's blocks per render layer, in contraption coordinates. origin: middle of its anchors in
@@ -96,21 +96,31 @@ final class CarriageCache {
     static final class Model {
         final Vec3 origin;
         final Direction forward;
-        final Map<RenderType, VertexBuffer> buffers;
         private final CompletableFuture<CarriageShell.Data> analysis;
         private Shell shell;
+        //Kept until full detail is baked, which only happens once the carriage is close enough to need it
+        private CarriageLevel level;
+        private Map<RenderType, VertexBuffer> buffers;
 
-        Model(Vec3 origin, Direction forward, Map<RenderType, VertexBuffer> buffers, CompletableFuture<CarriageShell.Data> analysis) {
+        Model(Vec3 origin, Direction forward, CarriageLevel level, CompletableFuture<CarriageShell.Data> analysis) {
             this.origin = origin;
             this.forward = forward;
-            this.buffers = buffers;
+            this.level = level;
             this.analysis = analysis;
+        }
+
+        //Full detail (L0), baked on first use within the bake budget, null until then
+        Map<RenderType, VertexBuffer> fullDetail() {
+            if (buffers == null && level != null && takeBake()) {
+                buffers = bakeFullDetail(level);
+                level = null;
+            }
+            return buffers;
         }
 
         //The lower detail levels, null while the analysis runs (or found nothing to show)
         Shell shell() {
-            if (shell == null && analysis != null && analysis.isDone() && shellUploadsThisFrame < SHELL_UPLOADS_PER_FRAME) {
-                shellUploadsThisFrame++;
+            if (shell == null && analysis != null && analysis.isDone() && takeBake()) {
                 CarriageShell.Data data = analysis.getNow(null);
                 shell = data == null ? Shell.EMPTY : Shell.upload(data);
             }
@@ -118,7 +128,7 @@ final class CarriageCache {
         }
 
         void close() {
-            buffers.values().forEach(VertexBuffer::close);
+            if (buffers != null) buffers.values().forEach(VertexBuffer::close);
             if (shell != null) shell.close();
             if (analysis != null) analysis.cancel(false);
         }
@@ -186,13 +196,32 @@ final class CarriageCache {
     private static final Map<Key, CompoundTag> pending = new HashMap<>();
     private static final Set<Key> captured = new HashSet<>();
     private static final Map<RenderType, BufferBuilder> builders = new LinkedHashMap<>();
-    private static int bakedThisFrame, shellUploadsThisFrame;
+    //Bakes (preparing a carriage, its full detail, uploading its lower levels) take milliseconds on the render thread. They are paid from a
+    // budget that refills at bakesPerSecond, whatever the frame rate, so at the start of a session, when every train
+    // is new and LOD mods load their terrain too, they can't take over the frame.
+    private static double bakeBudget;
+    //The analysis for the lower levels: one thread at the lowest priority, so it takes at most one core and yields to
+    // the game and LOD mods
+    private static final ExecutorService analysisThread = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "Distant Trains carriage analysis");
+        thread.setDaemon(true);
+        thread.setPriority(Thread.MIN_PRIORITY);
+        return thread;
+    });
 
     private CarriageCache() {}
 
-    static void startFrame() {
-        bakedThisFrame = 0;
-        shellUploadsThisFrame = 0;
+    //seconds: since the previous frame
+    static void startFrame(double seconds) {
+        int perSecond = DistantTrainsConfig.client().bakesPerSecond.get();
+        //At most one second's worth saved up, so a pause doesn't end in a burst
+        bakeBudget = Math.min(perSecond, bakeBudget + seconds * perSecond);
+    }
+
+    private static boolean takeBake() {
+        if (bakeBudget < 1) return false;
+        bakeBudget--;
+        return true;
     }
 
     //The carriage's model, null while unknown (never seen, still loading from disk, or waiting to be baked)
@@ -211,14 +240,12 @@ final class CarriageCache {
                     return null;
                 }
             }
-            //Baking takes a few milliseconds per carriage, spread over frames
-            if (bakedThisFrame >= DistantTrainsConfig.client().bakesPerFrame.get()) {
+            if (!takeBake()) {
                 pending.put(key, tag);
                 return null;
             }
-            bakedThisFrame++;
             pending.remove(key);
-            model = bake(tag);
+            model = prepare(tag);
             models.put(key, model);
         }
         return model == NONE ? null : model;
@@ -403,8 +430,9 @@ final class CarriageCache {
         }
     }
 
-    //The carriage's block models, as the game would tesselate them in a chunk, one buffer per render layer
-    private static Model bake(CompoundTag tag) {
+    //A stored carriage ready to draw: its blocks and block entities restored, the analysis for the lower levels
+    // started. Full detail is baked later, only if needed (Model.fullDetail).
+    private static Model prepare(CompoundTag tag) {
         if (tag.getInt("format") != FORMAT) return NONE;
         var blockLookup = BuiltInRegistries.BLOCK.asLookup();
         ListTag paletteTag = tag.getList("palette", Tag.TAG_COMPOUND);
@@ -429,8 +457,24 @@ final class CarriageCache {
             if (blockEntity != null) entities.put(pos, blockEntity);
         }
 
-        var dispatcher = Minecraft.getInstance().getBlockRenderer();
+        if (blocks.isEmpty()) return NONE;
         var level = new CarriageLevel(blocks, entities);
+        Vec3 origin = bogeyCentre(blocks);
+        Direction forward = Direction.from3DDataValue(tag.getInt("forward"));
+        var parts = shellParts(blocks, entities, level, origin, forward);
+        var analysis = CompletableFuture.supplyAsync(() -> CarriageShell.build(parts), analysisThread)
+                .exceptionally(e -> {
+                    warnOnce("Couldn't work out the lower detail levels of", "a carriage", e);
+                    return null;
+                });
+        return new Model(origin, forward, level, analysis);
+    }
+
+    //The carriage's block models, as the game would tesselate them in a chunk, one buffer per render layer
+    private static Map<RenderType, VertexBuffer> bakeFullDetail(CarriageLevel level) {
+        var blocks = level.blocks();
+        var entities = level.entities();
+        var dispatcher = Minecraft.getInstance().getBlockRenderer();
         var random = RandomSource.create();
         var pose = new PoseStack();
         //Everything drawn goes into one buffer per render type, in the order the types are first used
@@ -505,17 +549,7 @@ final class CarriageCache {
             }
         }
         VertexBuffer.unbind();
-        if (buffers.isEmpty()) return NONE;
-
-        Vec3 origin = bogeyCentre(blocks);
-        Direction forward = Direction.from3DDataValue(tag.getInt("forward"));
-        var parts = shellParts(blocks, entities, level, origin, forward);
-        var analysis = CompletableFuture.supplyAsync(() -> CarriageShell.build(parts), Util.backgroundExecutor())
-                .exceptionally(e -> {
-                    warnOnce("Couldn't work out the lower detail levels of", "a carriage", e);
-                    return null;
-                });
-        return new Model(origin, forward, buffers, analysis);
+        return buffers;
     }
 
     //What makes up a carriage's outside for its lower detail levels: each block's real shape (copycat panels and

@@ -129,8 +129,9 @@ public final class DistantTrainsConfig {
                 "Carriages seen up close are stored in .minecraft/distanttrains/carriages for their detail levels.");
         public final ConfigBool capture = b(true, "storeCarriages",
                 "Store carriages you see up close. Without it, unknown carriages stay boxes.");
-        public final ConfigInt bakesPerFrame = i(1, 1, 16, "bakesPerFrame",
-                "Carriage models built per frame. Higher fills in faster, lower keeps frame times steadier.");
+        public final ConfigInt bakesPerSecond = i(10, 1, 200, "bakesPerSecond",
+                "Carriage models built per second. Higher fills in faster, lower costs less frame time,",
+                "which matters most when joining a world while an LOD mod loads its terrain too.");
 
         @Override
         public String getName() {

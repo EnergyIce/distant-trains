@@ -100,6 +100,8 @@ public final class DistantTrainRenderer {
     //Last detail level per seen carriage, for the hysteresis in level()
     private static final Map<CarriageKey, Integer> levels = new HashMap<>();
     private static double lastArrival;
+    //Start of the previous frame, for the bake budget (CarriageCache.startFrame)
+    private static double lastFrame = Double.NaN;
     private static double interval = DEFAULT_INTERVAL;
 
     //Settings (DistantTrainsConfig), read once per frame. renderDelay: packet intervals far trains are drawn in the
@@ -193,6 +195,8 @@ public final class DistantTrainRenderer {
         loadSettings();
 
         double now = Util.getNanos() / 1e9;
+        CarriageCache.startFrame(Double.isNaN(lastFrame) ? 0 : now - lastFrame);
+        lastFrame = now;
         if (snapshots.isEmpty()) return;
 
         //Real carriages show up within Create's tracking range, unless the client sees fewer chunks than that
@@ -231,7 +235,6 @@ public final class DistantTrainRenderer {
         dotBuffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         float[] corners = new float[24];
         List<ModelDraw> modelDraws = new ArrayList<>();
-        CarriageCache.startFrame();
         for (var train : snapshots.peekLast().trains().entrySet()) {
             UUID id = train.getKey();
             //Far away the train is drawn renderDelay intervals in the past, smooth even when packets come late.
@@ -322,22 +325,26 @@ public final class DistantTrainRenderer {
                     var shell = model.shell();
                     float length = shell == null ? 0 : shell.bounds()[1] - shell.bounds()[0];
                     int level = level(perBlock, length, levels.getOrDefault(key, DOT));
-                    //Lower levels still being worked out in the background: full detail meanwhile, if it's close
-                    if (shell == null) level = level <= L2 ? L0 : DOT;
                     levels.put(key, level);
-                    switch (level) {
-                        case L0 -> modelDraws.add(new ModelDraw(model.buffers, modelView(pose, model, cx, cy, cz, frame, pull)));
-                        case L1 -> modelDraws.add(new ModelDraw(shell.l1(), frameView(pose, cx, cy, cz, frame, pull)));
-                        case L2 -> modelDraws.add(new ModelDraw(shell.l2(), frameView(pose, cx, cy, cz, frame, pull)));
-                        case L3 -> {
-                            boundsCorners(corners, cx, cy, cz, frame, shell.bounds(), pixel * boxMinPixels, pull);
-                            for (int f = 0; f < FACES.length; f++) {
-                                quad(buffer, pose, corners, FACES[f], false, tint(shell.faceColours()[f], 1, fogAmount));
+                    //Full detail is baked within the bake budget, the lower levels are worked out in the background.
+                    // Until they are ready: the shell for full detail, else the map style box below.
+                    var fullDetail = level == L0 ? model.fullDetail() : null;
+                    if (level == L0 && (fullDetail == null || fullDetail.isEmpty())) level = L1;
+                    if (level == L0 || shell != null) {
+                        switch (level) {
+                            case L0 -> modelDraws.add(new ModelDraw(fullDetail, modelView(pose, model, cx, cy, cz, frame, pull)));
+                            case L1 -> modelDraws.add(new ModelDraw(shell.l1(), frameView(pose, cx, cy, cz, frame, pull)));
+                            case L2 -> modelDraws.add(new ModelDraw(shell.l2(), frameView(pose, cx, cy, cz, frame, pull)));
+                            case L3 -> {
+                                boundsCorners(corners, cx, cy, cz, frame, shell.bounds(), pixel * boxMinPixels, pull);
+                                for (int f = 0; f < FACES.length; f++) {
+                                    quad(buffer, pose, corners, FACES[f], false, tint(shell.faceColours()[f], 1, fogAmount));
+                                }
                             }
+                            default -> dot(pose, left, up, cx, cy + boxHeight / 2, cz, pixel, maxDistance, tint(colour, 1, fogAmount));
                         }
-                        default -> dot(pose, left, up, cx, cy + boxHeight / 2, cz, pixel, maxDistance, tint(colour, 1, fogAmount));
+                        continue;
                     }
-                    continue;
                 }
 
                 //Never seen up close: a map style box, a dot once that's too small

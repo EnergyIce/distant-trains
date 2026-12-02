@@ -1,6 +1,7 @@
 package io.github.energyice.distanttrains;
 
 import com.mojang.logging.LogUtils;
+import net.minecraft.client.Minecraft;
 import net.minecraftforge.fml.ModList;
 import org.slf4j.Logger;
 
@@ -45,15 +46,22 @@ final class VoxyCompat {
 
     private VoxyCompat() {}
 
-    //null when Voxy isn't installed, isn't rendering right now, or isn't a version this adapter knows
+    //null when Voxy isn't installed, has rendering turned off, or isn't a version this adapter knows
     static View view() {
         if (!available) return null;
         try {
             Object voxyConfig = config.get(null);
-            Object system = renderSystem.invoke(null);
-            if (voxyConfig == null || system == null || !(boolean) renderingEnabled.invoke(voxyConfig)) {
-                report("not rendering (config " + (voxyConfig != null) + ", render system " + (system != null) + ")");
+            if (voxyConfig == null || !(boolean) renderingEnabled.invoke(voxyConfig)) {
+                report("not rendering (config " + (voxyConfig != null) + ")");
                 return null;
+            }
+            Object system = renderSystem.invoke(null);
+            if (system == null) {
+                //Still starting up, no LOD terrain yet: trains only where the game itself draws terrain, instead of
+                // all over an empty horizon while Voxy needs every frame it can get
+                report("starting, trains limited to the render distance");
+                double range = Minecraft.getInstance().options.getEffectiveRenderDistance() * 16;
+                return new View(range, false, 0, 0, null, 0, 0);
             }
             View view = new View(renderDistance.getFloat(voxyConfig) * BLOCKS_PER_RENDER_DISTANCE,
                     environmentalFog.getBoolean(voxyConfig),
