@@ -10,7 +10,5 @@ plugins {
 }
 
 rootProject.name = "distant-trains"
-//Shared by both mods below, bundled inside each of them
+//Shared with BlueMap Create Track Overlay (EnergyIce/Bluemap-3D-Trackoverlay, which has a copy), bundled inside both
 include("link")
-//The BlueMap overlay, a server mod of its own
-include("overlay")
