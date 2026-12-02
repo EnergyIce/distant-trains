@@ -22,7 +22,7 @@ It works on any server running Create, with nothing installed on the server: the
 - **Copycats and Framed Blocks** show the block they imitate, Steam 'n' Rails bogeys their style.
 - **Voxy support** ([1.20.1 Forge backport](https://github.com/EnergyIce/voxy)): trains fade into Voxy's distance fog like its terrain, are hidden past its LOD range and are hidden behind distant LOD hills. This goes through reflection only, the mod contains no Voxy code and runs fine without it.
 - **Optional server part**: `/distanttrains bake` sends every carriage on the network to your client, so you get detailed LODs of trains you have never been near.
-- **Full-detail carriages on BlueMap**: on servers running [BlueMap Create Track Overlay](overlay/README.md), your client bakes carriages for the web map, in the background and within its bake budget. Opt out with `bakeModelsForServer`.
+- **Full-detail carriages on BlueMap**: on servers running [BlueMap Create Track Overlay](https://github.com/EnergyIce/Bluemap-3D-Trackoverlay), your client bakes carriages for the web map, in the background and within its bake budget. Opt out with `bakeModelsForServer`.
 - **Settings in Create's style**, with Create's config screen.
 
 ## Requirements
@@ -38,7 +38,7 @@ Put the jar into the `mods` folder of your client. That's all you need on any se
 
 To use `/distanttrains bake`, the server needs the same jar too. Either side works without the other; the extra network channel is only used when both have the mod. In singleplayer it is always available.
 
-The BlueMap map is a separate server mod, [BlueMap Create Track Overlay](overlay/README.md), and doesn't need Distant Trains on the server. Both jars carry a small shared part, Distant Trains Link (`distanttrains_link`), which Forge loads once.
+The BlueMap map is a separate server mod, [BlueMap Create Track Overlay](https://github.com/EnergyIce/Bluemap-3D-Trackoverlay), and doesn't need Distant Trains on the server. Both jars carry a small shared part, Distant Trains Link (`distanttrains_link`), which Forge loads once.
 
 ## Server command
 
@@ -77,15 +77,9 @@ Carriages you see up close, or receive through `/distanttrains bake`, are stored
 ./gradlew build
 ```
 
-This builds all three projects in this repository:
+The jar ends up in `build/libs/`, with Distant Trains Link (`link/`) inside. The Gradle wrapper sets up Java 17 by itself.
 
-| Project | Jar | What it is |
-|---|---|---|
-| root | `build/libs/` | Distant Trains |
-| `overlay` | `overlay/build/libs/` | BlueMap Create Track Overlay |
-| `link` | `link/build/libs/` | Distant Trains Link, already inside both jars above |
-
-The Gradle wrapper sets up the JDKs by itself. Everything targets Java 17; the overlay is compiled with a Java 21 compiler because BlueMap's classes are Java 21.
+BlueMap Create Track Overlay bundles a copy of `link/`. Forge loads whichever copy has the higher version, so a change to it goes into both repositories, with `link_version` raised in both.
 
 ## License
 
