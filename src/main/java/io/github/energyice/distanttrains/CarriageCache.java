@@ -9,6 +9,7 @@ import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.blaze3d.platform.NativeImage;
 import com.simibubi.create.content.contraptions.actors.seat.SeatBlock;
 import net.minecraft.client.renderer.texture.TextureAtlasSprite;
+import net.minecraft.client.resources.model.BakedModel;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.block.Block;
@@ -520,7 +521,7 @@ final class CarriageCache {
         for (var entity : entities.entrySet()) {
             BlockEntity blockEntity = entity.getValue();
             var renderer = blockEntityRenderers.getRenderer(blockEntity);
-            if (renderer == null) continue;
+            if (renderer == null || unrecordable(blockEntity)) continue;
             BlockPos pos = entity.getKey();
             pose.pushPose();
             pose.translate(pos.getX(), pos.getY(), pos.getZ());
@@ -602,6 +603,9 @@ final class CarriageCache {
             try {
                 if (blockEntity != null) data = blockEntity.getModelData();
                 data = model.getModelData(level, pos, state, data);
+                //Invisible in game (no model geometry, nothing a renderer here draws for it): Armourer's Workshop
+                // blocks use these as hitboxes for floating text and logos. Their shape would show as solid blocks.
+                if (!door && !hasGeometry(model, state, data)) continue;
                 int rgb = spriteColour(model.getParticleIcon(data));
                 int tint = Minecraft.getInstance().getBlockColors().getColor(state, level, pos, 0);
                 if (tint != -1) rgb = multiply(rgb, tint);
@@ -611,6 +615,26 @@ final class CarriageCache {
             }
         }
         return parts;
+    }
+
+    //Whether a block's model has any faces at all; builtin/entity models (drawn by a block entity renderer) have none
+    private static boolean hasGeometry(BakedModel model, BlockState state, ModelData data) {
+        RandomSource random = RandomSource.create(42);
+        for (RenderType layer : model.getRenderTypes(state, random, data)) {
+            if (!model.getQuads(state, null, random, data, layer).isEmpty()) return true;
+            for (Direction side : Direction.values()) {
+                if (!model.getQuads(state, side, random, data, layer).isEmpty()) return true;
+            }
+        }
+        return false;
+    }
+
+    //Block entities whose renderer can't be recorded. Armourer's Workshop hands its skins to its own pipeline, which
+    // only puts a marker into the buffers it is given and draws the skin itself later, wherever the render type is
+    // next set up: there is nothing to record, and it would draw that skin out of place.
+    private static boolean unrecordable(BlockEntity blockEntity) {
+        var type = BuiltInRegistries.BLOCK_ENTITY_TYPE.getKey(blockEntity.getType());
+        return type != null && type.getNamespace().equals("armourers_workshop");
     }
 
     private static final Map<TextureAtlasSprite, Integer> spriteColours = new HashMap<>();
