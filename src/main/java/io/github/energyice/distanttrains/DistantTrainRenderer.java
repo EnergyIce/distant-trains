@@ -9,6 +9,7 @@ import com.mojang.blaze3d.vertex.Tesselator;
 import com.mojang.blaze3d.vertex.VertexBuffer;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.simibubi.create.CreateClient;
+import com.simibubi.create.compat.trainmap.TrainMapSync;
 import com.simibubi.create.compat.trainmap.TrainMapSyncClient;
 import com.simibubi.create.content.trains.entity.CarriageContraptionEntity;
 import io.github.energyice.distanttrains.link.MapColours;
@@ -34,6 +35,7 @@ import org.joml.Vector3f;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -86,7 +88,8 @@ public final class DistantTrainRenderer {
     private record CarriageKey(UUID train, int index) {}
 
     //backwards: the train drives towards its last carriage, Create's map puts the head sprite there then
-    private record TrainState(float[] positions, List<ResourceKey<Level>> dimensions, boolean backwards) {}
+    //waiting: Create reports the train standing at a signal (it only does once the train has stopped)
+    private record TrainState(float[] positions, List<ResourceKey<Level>> dimensions, boolean backwards, boolean waiting) {}
 
     //time is a smoothed arrival time in seconds, see addSnapshot
     private record Snapshot(double time, Map<UUID, TrainState> trains) {}
@@ -161,7 +164,8 @@ public final class DistantTrainRenderer {
             var entry = train.getValue();
             if (entry.positions == null || entry.dimensions == null) continue;
             //Create mutates the previous positions array on dimension changes, keep our own copy
-            trains.put(train.getKey(), new TrainState(entry.positions.clone(), entry.dimensions, entry.backwards));
+            boolean waiting = entry.signalState != null && entry.signalState != TrainMapSync.SignalState.NOT_WAITING;
+            trains.put(train.getKey(), new TrainState(entry.positions.clone(), entry.dimensions, entry.backwards, waiting));
         }
 
         Snapshot last = snapshots.peekLast();
@@ -253,6 +257,11 @@ public final class DistantTrainRenderer {
                 times.add(snapshot.time());
             }
             double index = snapshotIndex(times, renderTime);
+            //Where the train stands still: between two snapshots with the same positions, and after the newest one
+            // while it waits at a signal
+            boolean[] still = new boolean[states.size()];
+            for (int s = 0; s < still.length - 1; s++) still[s] = Arrays.equals(states.get(s).positions(), states.get(s + 1).positions());
+            still[still.length - 1] = next.waiting();
 
             //Every client knows every train (TrainPacket), including the map colour picked for it
             var clientTrain = CreateClient.RAILWAYS.trains.get(train.getKey());
@@ -277,7 +286,7 @@ public final class DistantTrainRenderer {
                         points[s] = sameDimension || s == states.size() - 1 ? states.get(s).positions()[k] : points[s + 1];
                     }
                     double camAxis = k % 3 == 0 ? cam.x : k % 3 == 1 ? cam.y : cam.z;
-                    anchors[k] = spline(points, index) - camAxis;
+                    anchors[k] = spline(points, index, still) - camAxis;
                 }
             }
 
@@ -542,7 +551,10 @@ public final class DistantTrainRenderer {
     // them cuts every curve short (the carriages wobbled inwards once per packet); the spline follows the arc. Past
     // either end the points are continued quadratically, so a train keeps following a steady curve ahead of the
     // newest packet instead of running straight off it and snapping back.
-    static double spline(double[] points, double index) {
+    // still[s]: the train stands from point s to the next one (or, for the newest point, from then on). It stays put
+    // there, and on the way into such a stop it doesn't pass the stop: the curve would overshoot a hard braking train
+    // past it, or run it on ahead of the newest packet, and then pull it back.
+    static double spline(double[] points, double index, boolean[] still) {
         int n = points.length;
         if (n == 1) return points[0];
         //e[1..n] are the points, e[0] and e[n+1], e[n+2] their continuation
@@ -553,8 +565,11 @@ public final class DistantTrainRenderer {
         e[n + 1] = quadratic ? 3 * e[n] - 3 * e[n - 1] + e[n - 2] : 2 * e[n] - e[n - 1];
         e[n + 2] = quadratic ? 3 * e[n + 1] - 3 * e[n] + e[n - 1] : 2 * e[n + 1] - e[n];
         int i = Math.min((int) Math.floor(index), n - 1);
+        if (still[i]) return points[i];
         double t = index - i, p0 = e[i], p1 = e[i + 1], p2 = e[i + 2], p3 = e[i + 3];
-        return 0.5 * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (3 * p1 - p0 - 3 * p2 + p3) * t * t * t);
+        double value = 0.5 * (2 * p1 + (p2 - p0) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (3 * p1 - p0 - 3 * p2 + p3) * t * t * t);
+        if (i < n - 1 && still[i + 1]) value = Mth.clamp(value, Math.min(p1, p2), Math.max(p1, p2));
+        return value;
     }
 
     //Distance from the camera to the train's closest carriage in this dimension, infinite if none is here
