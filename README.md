@@ -63,6 +63,8 @@ Changes apply immediately.
 
 Carriages you see up close, or receive through `/distanttrains bake`, are stored in `.minecraft/distanttrains/carriages/`, one small file per carriage. Train ids are unique, so the folder serves every server and world. Deleting it is safe: carriages show as boxes again until you see them up close.
 
+The folder cleans itself up: when you leave a world, carriages of trains that haven't existed in any world you played in for 60 days are deleted (trains taken apart, or servers you stopped playing on). Change the number of days with `deleteUnusedAfterDays`, or set it to 0 to keep everything.
+
 ## Known limitations
 
 - Shaderpacks (Oculus) are untested.

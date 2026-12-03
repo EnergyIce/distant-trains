@@ -4,7 +4,7 @@
   "package": "io.github.energyice.distanttrains.mixin",
   "compatibilityLevel": "JAVA_17",
   "refmap": "distanttrains.refmap.json",
-  "client": ["CompositeRenderTypeAccessor", "CompositeStateAccessor", "GameRendererMixin", "TextureStateAccessor", "TrainMapSyncClientMixin"],
+  "client": ["CompositeRenderTypeAccessor", "CompositeStateAccessor", "GameRendererMixin", "ConfigScreenMixin", "TextureStateAccessor", "TrainMapSyncClientMixin"],
   "injectors": {
     "defaultRequire": 1
   }
