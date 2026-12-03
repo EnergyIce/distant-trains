@@ -1,7 +1,10 @@
 package io.github.energyice.distanttrains;
 
+import com.mojang.blaze3d.shaders.FogShape;
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
+import net.minecraft.util.Mth;
 import net.minecraftforge.fml.ModList;
 import org.slf4j.Logger;
 
@@ -14,9 +17,6 @@ import java.lang.reflect.Method;
 final class VoxyCompat {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final double BLOCKS_PER_RENDER_DISTANCE = 32 * 16;
-
-    //What Voxy renders this frame. fogColour: rgb 0..1. fog false: Voxy's environmental fog is off.
-    record View(double range, boolean fog, float fogStart, float fogEnd, float[] fogColour, float fogIntensity, float fogDensity) {}
 
     private static boolean available = ModList.get().isLoaded("voxy");
     private static Field config, renderDistance, fogIntensity, fogDensity, environmentalFog;
@@ -47,7 +47,7 @@ final class VoxyCompat {
     private VoxyCompat() {}
 
     //null when Voxy isn't installed, has rendering turned off, or isn't a version this adapter knows
-    static View view() {
+    static DistantTrainRenderer.Lod view() {
         if (!available) return null;
         try {
             Object voxyConfig = config.get(null);
@@ -61,20 +61,32 @@ final class VoxyCompat {
                 // all over an empty horizon while Voxy needs every frame it can get
                 report("starting, trains limited to the render distance");
                 double range = Minecraft.getInstance().options.getEffectiveRenderDistance() * 16;
-                return new View(range, false, 0, 0, null, 0, 0);
+                return new DistantTrainRenderer.Lod(range, null);
             }
-            View view = new View(renderDistance.getFloat(voxyConfig) * BLOCKS_PER_RENDER_DISTANCE,
-                    environmentalFog.getBoolean(voxyConfig),
-                    (float) fogStart.invoke(system), (float) fogEnd.invoke(system), (float[]) fogColour.invoke(system),
-                    fogIntensity.getFloat(voxyConfig), fogDensity.getFloat(voxyConfig));
-            report("LOD range " + Math.round(view.range()) + ", fog " + (view.fog() ? "on" : "off") + " from "
-                    + Math.round(view.fogStart()) + " to " + Math.round(view.fogEnd()) + ", intensity "
-                    + view.fogIntensity() + ", density " + view.fogDensity());
-            return view;
+            double range = renderDistance.getFloat(voxyConfig) * BLOCKS_PER_RENDER_DISTANCE;
+            boolean fogOn = environmentalFog.getBoolean(voxyConfig);
+            float start = (float) fogStart.invoke(system), end = (float) fogEnd.invoke(system);
+            float intensity = fogIntensity.getFloat(voxyConfig), density = fogDensity.getFloat(voxyConfig);
+            report("LOD range " + Math.round(range) + ", fog " + (fogOn ? "on" : "off") + " from " + Math.round(start)
+                    + " to " + Math.round(end) + ", intensity " + intensity + ", density " + density);
+            boolean fog = fogOn && Math.abs(end - start) > 1;
+            return new DistantTrainRenderer.Lod(range, fog ? fog(start, end, (float[]) fogColour.invoke(system), intensity, density) : null);
         } catch (ReflectiveOperationException | RuntimeException e) {
             disable(e);
             return null;
         }
+    }
+
+    //Voxy's LOD fog (post/blit_texture_depth_cutout.frag): smoothstep, bent by density, scaled by intensity
+    private static DistantTrainRenderer.Fog fog(float start, float end, float[] colour, float intensity, float density) {
+        var shape = RenderSystem.getShaderFogShape() == FogShape.CYLINDER
+                ? DistantTrainRenderer.Fog.Shape.CYLINDER : DistantTrainRenderer.Fog.Shape.SPHERE;
+        return new DistantTrainRenderer.Fog(start, end, colour, shape, t -> {
+            t = Mth.clamp(t, 0, 1);
+            t = t * t * (3 - 2 * t);
+            if (density > 0) t = (Math.exp(density * t) - 1) / (Math.exp(density) - 1);
+            return t * intensity;
+        });
     }
 
     //What the adapter sees, logged whenever it changes, so a mismatch with Voxy's terrain can be traced in latest.log

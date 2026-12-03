@@ -29,6 +29,7 @@ import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
 import net.minecraftforge.client.event.RenderLevelStageEvent;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
+import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.common.Mod;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
@@ -43,6 +44,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.DoubleUnaryOperator;
 
 //Draws every carriage whose real entity isn't loaded: a box along its track while it's big enough on screen, a dot
 // further away. Positions come from Create's train map feed (TrainMapSyncClient), which the server sends to any client
@@ -109,6 +111,7 @@ public final class DistantTrainRenderer {
             hysteresis, boxMinPixels;
     private static final double[] levelLimits = new double[4];
     private static boolean showDots, unseenBoxes, lodFog, lodRange;
+    private static final boolean DISTANT_HORIZONS = ModList.get().isLoaded("distanthorizons");
 
     private DistantTrainRenderer() {}
 
@@ -223,10 +226,8 @@ public final class DistantTrainRenderer {
         var dimension = mc.level.dimension();
         //With an LOD mod, trains end where its terrain ends and fade into its fog. Without one there is nothing
         // past the render distance to match, so trains show at any distance, unfogged.
-        VoxyCompat.View lod = lodRange || lodFog ? VoxyCompat.view() : null;
-        fog = lod == null || !lodFog || !lod.fog() || Math.abs(lod.fogEnd() - lod.fogStart()) <= 1 ? null
-                : new Fog(lod.fogStart(), lod.fogEnd(), lod.fogIntensity(), lod.fogDensity(), lod.fogColour(),
-                RenderSystem.getShaderFogShape() == FogShape.CYLINDER);
+        Lod lod = lodView(event.getProjectionMatrix(), pose);
+        fog = lod == null || !lodFog ? null : lod.fog();
 
         BufferBuilder buffer = Tesselator.getInstance().getBuilder();
         buffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
@@ -482,7 +483,7 @@ public final class DistantTrainRenderer {
     }
 
     //Carriage models with the game's own chunk layers and shaders, so they look like terrain. Fog: the shaders
-    // only know vanilla's, so Voxy's is put in its place for these draws (without Voxy's density curve).
+    // only know vanilla's, so the LOD mod's is put in its place for these draws (linear, without its curve).
     private static void drawModels(List<ModelDraw> draws, Matrix4f projection) {
         float fogStart = RenderSystem.getShaderFogStart(), fogEnd = RenderSystem.getShaderFogEnd();
         float[] fogColour = RenderSystem.getShaderFogColor().clone();
@@ -491,7 +492,7 @@ public final class DistantTrainRenderer {
             RenderSystem.setShaderFogStart(fog.start());
             RenderSystem.setShaderFogEnd(fog.end());
             RenderSystem.setShaderFogColor(fog.colour()[0], fog.colour()[1], fog.colour()[2]);
-            RenderSystem.setShaderFogShape(fog.cylinder() ? FogShape.CYLINDER : FogShape.SPHERE);
+            RenderSystem.setShaderFogShape(fog.shape() == Fog.Shape.SPHERE ? FogShape.SPHERE : FogShape.CYLINDER);
         } else {
             //No LOD mod: no fog, vanilla's would hide everything past the render distance
             RenderSystem.setShaderFogStart(Float.MAX_VALUE);
@@ -593,15 +594,33 @@ public final class DistantTrainRenderer {
         return Mth.clamp((Math.sqrt(dx * dx + dy * dy + dz * dz) - COUPLING_GAP) / 2, 0.5, MAX_OVERHANG);
     }
 
-    //Voxy's LOD fog (post/blit_texture_depth_cutout.frag), so carriages fade exactly like the terrain they're on.
-    // colour: rgb 0..1. cylinder: vanilla's cylindrical fog shape instead of spherical.
-    private record Fog(float start, float end, float intensity, float density, float[] colour, boolean cylinder) {
+    //Voxy first, it also merges its terrain into the game's depth buffer. Distant Horizons doesn't, its depth is
+    // written in here, before any train is drawn.
+    private static Lod lodView(Matrix4f projection, Matrix4f pose) {
+        Lod voxy = VoxyCompat.view();
+        if (voxy != null || !DISTANT_HORIZONS) return voxy;
+        DistantHorizonsCompat.writeDepth(projection, pose);
+        return DistantHorizonsCompat.view();
+    }
+
+    //An LOD mod's terrain this frame: it ends at range (blocks), fog null for none
+    record Lod(double range, Fog fog) {}
+
+    //An LOD mod's fog, so carriages fade exactly like the terrain they're on. colour: rgb 0..1. curve: the fog amount
+    // at t, the distance's fraction from start to end, not clamped.
+    record Fog(float start, float end, float[] colour, Shape shape, DoubleUnaryOperator curve) {
+        //How distance is measured: straight, vanilla's cylinder (horizontal or vertical, whichever is larger), or
+        // horizontal only
+        enum Shape { SPHERE, CYLINDER, HORIZONTAL }
+
         float amount(double x, double y, double z) {
-            double distance = cylinder ? Math.max(Math.sqrt(x * x + z * z), Math.abs(y)) : Math.sqrt(x * x + y * y + z * z);
-            double t = Mth.clamp((distance - start) / (end - start), 0, 1);
-            t = t * t * (3 - 2 * t);
-            if (density > 0) t = (Math.exp(density * t) - 1) / (Math.exp(density) - 1);
-            return (float) Mth.clamp(t * intensity, 0, 1);
+            double horizontal = Math.sqrt(x * x + z * z);
+            double distance = switch (shape) {
+                case SPHERE -> Math.sqrt(x * x + y * y + z * z);
+                case CYLINDER -> Math.max(horizontal, Math.abs(y));
+                case HORIZONTAL -> horizontal;
+            };
+            return (float) Mth.clamp(curve.applyAsDouble((distance - start) / (end - start)), 0, 1);
         }
     }
 

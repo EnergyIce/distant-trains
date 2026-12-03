@@ -4,8 +4,10 @@ import net.createmod.catnip.config.ui.BaseConfigScreen;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.ConfigScreenHandler;
 import io.github.energyice.distanttrains.link.ModelLink;
+import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.ModLoadingContext;
 import net.minecraftforge.fml.common.Mod;
+import net.minecraftforge.fml.javafmlmod.FMLJavaModLoadingContext;
 import net.minecraftforge.fml.loading.FMLEnvironment;
 
 //Rendering is client side (DistantTrainRenderer). Optionally also on the server, for /distanttrains bake (BakeServer).
@@ -25,6 +27,8 @@ public class DistantTrains {
     private static final class Client {
         static void register(ModLoadingContext context) {
             ModelLink.clientBaker = ModelBaker::onBakeModel;
+            //Only touched with Distant Horizons present, its classes don't exist otherwise
+            if (ModList.get().isLoaded("distanthorizons")) DistantHorizonsCompat.register(FMLJavaModLoadingContext.get().getModEventBus());
             //Create's config screen, for the Config button in the mod list
             context.registerExtensionPoint(ConfigScreenHandler.ConfigScreenFactory.class,
                     () -> new ConfigScreenHandler.ConfigScreenFactory((mc, parent) -> new BaseConfigScreen(parent, MOD_ID)));

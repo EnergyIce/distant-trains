@@ -116,7 +116,7 @@ public final class DistantTrainsConfig {
                 "Blocks before the real carriages' range over which a train goes from smoothingDelay to handoverDelay.");
 
         public final ConfigGroup lodMods = group(1, "lodMods",
-                "Working together with LOD mods (Voxy).");
+                "Working together with LOD mods (Voxy, Distant Horizons).");
         public final ConfigBool lodFog = b(true, "lodFog",
                 "Fade trains into the LOD mod's distance fog, like its terrain.");
         public final ConfigBool lodRange = b(true, "limitToLodRange",
