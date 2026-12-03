@@ -232,6 +232,7 @@ public final class DistantTrainRenderer {
         List<ModelDraw> modelDraws = new ArrayList<>();
         for (var train : snapshots.peekLast().trains().entrySet()) {
             UUID id = train.getKey();
+            CarriageCache.trainSeen(id);
             //Far away the train is drawn renderDelay intervals in the past, smooth even when packets come late.
             // Coming up to the real carriages that delay would put it many blocks behind them, so it slides towards
             // nearDelay on the way in, one time for the whole train so its carriages stay together.

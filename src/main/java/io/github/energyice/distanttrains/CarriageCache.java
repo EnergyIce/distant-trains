@@ -394,7 +394,21 @@ final class CarriageCache {
         if (warned.add(problem + subject)) LOGGER.warn("{} {} in a carriage model, it will be missing there", problem, subject, e);
     }
 
+    //Trains that existed while in this world (every client knows every train), see cleanUp. Main thread only.
+    private static final Set<UUID> trainsSeen = new HashSet<>();
+
+    static void trainSeen(UUID train) {
+        trainsSeen.add(train);
+    }
+
+    //On leaving a world
     static void clear() {
+        //Also the trains Create still knows, in case none were drawn (rendering turned off)
+        trainsSeen.addAll(CreateClient.RAILWAYS.trains.keySet());
+        Set<UUID> seen = Set.copyOf(trainsSeen);
+        trainsSeen.clear();
+        int days = DistantTrainsConfig.client().keepDays.get();
+        Util.ioPool().execute(() -> cleanUp(seen, days));
         //GPU buffers can only be freed on the render thread
         var toClose = new ArrayList<>(models.values());
         RenderSystem.recordRenderCall(() -> toClose.forEach(Model::close));
@@ -405,8 +419,42 @@ final class CarriageCache {
         spriteColours.clear();
     }
 
+    private static File directory() {
+        return new File(Minecraft.getInstance().gameDirectory, "distanttrains/carriages");
+    }
+
     private static File file(Key key) {
-        return new File(Minecraft.getInstance().gameDirectory, "distanttrains/carriages/" + key.train() + "-" + key.index() + ".nbt");
+        return new File(directory(), key.train() + "-" + key.index() + ".nbt");
+    }
+
+    //The files' modification time is when their train last existed in a world you were in: files of the trains seen
+    // there are touched, files of trains not seen anywhere for days are deleted (taken apart, or on a server you
+    // don't play on any more; seen again up close or baked, they come back). Leftover temporary files go too.
+    private static void cleanUp(Set<UUID> seen, int days) {
+        File[] files = directory().listFiles();
+        if (files == null) return;
+        long now = System.currentTimeMillis(), day = 24 * 60 * 60 * 1000L;
+        int deleted = 0;
+        for (File file : files) {
+            String name = file.getName();
+            if (name.endsWith(".tmp")) {
+                if (file.lastModified() < now - day && file.delete()) deleted++;
+                continue;
+            }
+            if (!name.endsWith(".nbt") || name.length() < 36) continue;
+            UUID train;
+            try {
+                train = UUID.fromString(name.substring(0, 36));
+            } catch (IllegalArgumentException e) {
+                continue;
+            }
+            if (seen.contains(train)) {
+                if (!file.setLastModified(now)) LOGGER.warn("Couldn't mark cached carriage {} as in use", file);
+            } else if (days > 0 && file.lastModified() < now - days * day && file.delete()) {
+                deleted++;
+            }
+        }
+        if (deleted > 0) LOGGER.info("Deleted {} cached carriages of trains not seen for {} days", deleted, days);
     }
 
     private static CompoundTag read(Key key) {

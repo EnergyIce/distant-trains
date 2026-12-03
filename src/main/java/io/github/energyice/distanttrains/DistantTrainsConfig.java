@@ -132,6 +132,9 @@ public final class DistantTrainsConfig {
         public final ConfigInt bakesPerSecond = i(10, 1, 200, "bakesPerSecond",
                 "Carriage models built per second. Higher fills in faster, lower costs less frame time,",
                 "which matters most when joining a world while an LOD mod loads its terrain too.");
+        public final ConfigInt keepDays = i(60, 0, 3650, "deleteUnusedAfterDays",
+                "Delete stored carriages of trains that haven't existed in any world you played in for this many days,",
+                "so the folder doesn't keep trains that were taken apart. Checked when leaving a world. 0 keeps them forever.");
 
         public final ConfigGroup server = group(1, "server",
                 "Helping a server that runs BlueMap Create Track Overlay.");
