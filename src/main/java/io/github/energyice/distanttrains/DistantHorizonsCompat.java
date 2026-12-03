@@ -4,7 +4,6 @@ import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.blaze3d.vertex.BufferBuilder;
 import com.mojang.blaze3d.vertex.BufferUploader;
 import com.mojang.blaze3d.vertex.DefaultVertexFormat;
-import com.mojang.blaze3d.vertex.Tesselator;
 import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.logging.LogUtils;
 import com.seibel.distanthorizons.api.DhApi;
@@ -38,6 +37,8 @@ final class DistantHorizonsCompat {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static boolean available = true;
     private static ShaderInstance depthShader;
+    //Its own: the trains' builder is still being filled when this draws
+    private static final BufferBuilder quad = new BufferBuilder(64);
     //This frame's, from DH's render events, cleared at the start of every frame: null when DH drew nothing
     private static Matrix4f inverseDhViewProjection;
     private static DhApiFogRenderParam fog;
@@ -142,7 +143,6 @@ final class DistantHorizonsCompat {
             RenderSystem.enableDepthTest();
             RenderSystem.depthFunc(515); //GL_LEQUAL, the game's default
             RenderSystem.disableCull();
-            BufferBuilder quad = Tesselator.getInstance().getBuilder();
             quad.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION);
             quad.vertex(-1, -1, 0).endVertex();
             quad.vertex(1, -1, 0).endVertex();
