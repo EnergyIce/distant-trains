@@ -40,6 +40,8 @@ mixin {
 
 dependencies {
     modCompileOnly("maven.modrinth:create:${property("create_version")}")
+    //Optional: only its public API is used, and only when it is installed
+    compileOnly("maven.modrinth:distanthorizons:${property("distanthorizons_version")}")
     //Bundled inside Create's jar at runtime
     modCompileOnly("net.createmod.ponder:Ponder-Forge-${property("minecraft_version")}:${property("ponder_version")}") { isTransitive = false }
     //Shared with BlueMap Create Track Overlay, bundled inside the jar
