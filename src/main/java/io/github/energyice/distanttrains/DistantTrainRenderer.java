@@ -31,6 +31,7 @@ import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.ModList;
 import net.minecraftforge.fml.common.Mod;
+import org.joml.FrustumIntersection;
 import org.joml.Matrix4f;
 import org.joml.Vector3f;
 
@@ -86,6 +87,14 @@ public final class DistantTrainRenderer {
     private static final BufferBuilder dotBuffer = new BufferBuilder(256);
     //This frame's fog, null for none
     private static Fog fog;
+    //Reused every frame instead of allocated per train and carriage. Render thread only.
+    private static final Set<CarriageKey> loaded = new HashSet<>();
+    private static final List<TrainState> states = new ArrayList<>();
+    private static final List<ModelDraw> modelDraws = new ArrayList<>();
+    private static double[] times = new double[MAX_SNAPSHOTS], points = new double[MAX_SNAPSHOTS], anchors = new double[0];
+    private static boolean[] still = new boolean[MAX_SNAPSHOTS], here = new boolean[0];
+    private static final double[] frame = new double[9];
+    private static final float[] corners = new float[24];
 
     private record CarriageKey(UUID train, int index) {}
 
@@ -186,6 +195,8 @@ public final class DistantTrainRenderer {
         }
         lastArrival = now;
         snapshots.addLast(new Snapshot(time, trains));
+        //Trains gone (taken apart, or the world changed) don't need their levels any more
+        levels.keySet().removeIf(key -> !trains.containsKey(key.train()));
         if (snapshots.size() > MAX_SNAPSHOTS) snapshots.removeFirst();
     }
 
@@ -194,6 +205,18 @@ public final class DistantTrainRenderer {
         if (event.getStage() != RenderLevelStageEvent.Stage.AFTER_PARTICLES) return;
         var mc = Minecraft.getInstance();
         if (mc.level == null || !DistantTrainsConfig.client().enabled.get()) return;
+        //Its own entry in the profiler (F3 pie chart, Spark), under the level's
+        var profiler = mc.getProfiler();
+        profiler.push("distanttrains");
+        try {
+            render(event, mc);
+        } finally {
+            profiler.pop();
+        }
+    }
+
+    private static void render(RenderLevelStageEvent event, Minecraft mc) {
+        var profiler = mc.getProfiler();
         loadSettings();
 
         double now = Util.getNanos() / 1e9;
@@ -204,7 +227,7 @@ public final class DistantTrainRenderer {
         //Real carriages show up within Create's tracking range, unless the client sees fewer chunks than that
         double entityRange = Math.min(CARRIAGE_TRACKING_RANGE, mc.options.getEffectiveRenderDistance() * 16);
 
-        Set<CarriageKey> loaded = new HashSet<>();
+        loaded.clear();
         for (Entity entity : mc.level.entitiesForRendering()) {
             if (entity instanceof CarriageContraptionEntity carriage) {
                 loaded.add(new CarriageKey(carriage.trainId, carriage.carriageIndex));
@@ -225,16 +248,20 @@ public final class DistantTrainRenderer {
         double maxDistance = mc.gameRenderer.getDepthFar() * 0.99;
         var dimension = mc.level.dimension();
         //With an LOD mod, trains end where its terrain ends and fade into its fog. Without one there is nothing
-        // past the render distance to match, so trains show at any distance, unfogged.
-        Lod lod = lodView(event.getProjectionMatrix(), pose);
+        // past the render distance to match, so trains show at any distance, unfogged. Voxy first: it merges its
+        // terrain into the game's depth buffer. Distant Horizons doesn't, its depth is written in below.
+        Lod lod = VoxyCompat.view();
+        boolean dhTerrain = lod == null && DISTANT_HORIZONS && (lod = DistantHorizonsCompat.view()) != null;
         fog = lod == null || !lodFog ? null : lod.fog();
+        //What's on screen: carriages elsewhere are neither drawn nor baked (zooming in turned all of them detailed)
+        var culling = new FrustumIntersection(new Matrix4f(event.getProjectionMatrix()).mul(pose));
 
+        profiler.push("trains");
         BufferBuilder buffer = Tesselator.getInstance().getBuilder();
         buffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         hullBuffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         dotBuffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
-        float[] corners = new float[24];
-        List<ModelDraw> modelDraws = new ArrayList<>();
+        modelDraws.clear();
         for (var train : snapshots.peekLast().trains().entrySet()) {
             UUID id = train.getKey();
             CarriageCache.trainSeen(id);
@@ -245,24 +272,22 @@ public final class DistantTrainRenderer {
             double renderTime = now - Mth.lerp(near, interval * renderDelay, nearDelay);
             //The train's snapshots, oldest first, as far back as it kept the same carriages
             TrainState next = train.getValue();
-            List<TrainState> states = new ArrayList<>();
-            List<Double> times = new ArrayList<>();
+            states.clear();
             for (Snapshot snapshot : snapshots) {
                 TrainState state = snapshot.trains().get(id);
                 if (state == null || state.positions().length != next.positions().length) {
                     states.clear();
-                    times.clear();
                     continue;
                 }
+                times[states.size()] = snapshot.time();
                 states.add(state);
-                times.add(snapshot.time());
             }
-            double index = snapshotIndex(times, renderTime);
+            int count = states.size();
+            double index = snapshotIndex(times, count, renderTime);
             //Where the train stands still: between two snapshots with the same positions, and after the newest one
             // while it waits at a signal
-            boolean[] still = new boolean[states.size()];
-            for (int s = 0; s < still.length - 1; s++) still[s] = Arrays.equals(states.get(s).positions(), states.get(s + 1).positions());
-            still[still.length - 1] = next.waiting();
+            for (int s = 0; s < count - 1; s++) still[s] = Arrays.equals(states.get(s).positions(), states.get(s + 1).positions());
+            still[count - 1] = next.waiting();
 
             //Every client knows every train (TrainPacket), including the map colour picked for it
             var clientTrain = CreateClient.RAILWAYS.trains.get(train.getKey());
@@ -271,23 +296,22 @@ public final class DistantTrainRenderer {
             int carriages = Math.min(next.positions().length / 6, next.dimensions().size());
             //Interpolated anchors relative to the camera, laid out like Create's: leading xyz, trailing xyz per
             // carriage. Boxes are sized against their neighbours, so all of them first.
-            double[] anchors = new double[carriages * 6];
-            boolean[] here = new boolean[carriages];
-            double[] points = new double[states.size()];
+            if (anchors.length < carriages * 6) anchors = new double[carriages * 6];
+            if (here.length < carriages) here = new boolean[carriages];
             for (int i = 0; i < carriages; i++) {
                 //null when the carriage is in a portal between dimensions
                 var carriageDimension = next.dimensions().get(i);
                 here[i] = dimension.equals(carriageDimension);
                 if (!here[i]) continue;
                 for (int k = i * 6; k < i * 6 + 6; k++) {
-                    for (int s = states.size() - 1; s >= 0; s--) {
+                    for (int s = count - 1; s >= 0; s--) {
                         var dimensions = states.get(s).dimensions();
                         boolean sameDimension = i < dimensions.size() && carriageDimension.equals(dimensions.get(i));
                         //Before it came through a portal: hold the first position on this side
-                        points[s] = sameDimension || s == states.size() - 1 ? states.get(s).positions()[k] : points[s + 1];
+                        points[s] = sameDimension || s == count - 1 ? states.get(s).positions()[k] : points[s + 1];
                     }
                     double camAxis = k % 3 == 0 ? cam.x : k % 3 == 1 ? cam.y : cam.z;
-                    anchors[k] = spline(points, index, still) - camAxis;
+                    anchors[k] = spline(points, count, index, still) - camAxis;
                 }
             }
 
@@ -305,6 +329,12 @@ public final class DistantTrainRenderer {
                 float fogAmount = fog == null ? 0 : fog.amount(cx, cy + boxHeight / 2, cz);
                 if (fogAmount >= 0.999f) continue;
                 double pixel = distance * pixelSize;
+                //A sphere around the carriage, shrunk towards the camera to within the far plane: that keeps it on the
+                // same side of the other planes, they all go through the camera
+                double radius = anchorDistance < 1e-3 ? pixel * dotPixels : anchorDistance / 2 + MAX_OVERHANG;
+                double shrink = distance > maxDistance / 2 ? maxDistance / 2 / distance : 1;
+                if (!culling.testSphere((float) (cx * shrink), (float) ((cy + boxHeight / 2) * shrink), (float) (cz * shrink),
+                        (float) (radius * shrink))) continue;
                 if (anchorDistance < 1e-3) {
                     dot(pose, left, up, cx, cy + boxHeight / 2, cz, pixel, maxDistance, tint(colour, 1, fogAmount));
                     continue;
@@ -321,7 +351,9 @@ public final class DistantTrainRenderer {
                 uy /= upLength;
                 uz /= upLength;
                 double rx = fy * uz - fz * uy, ry = fz * ux - fx * uz, rz = fx * uy - fy * ux;
-                double[] frame = {fx, fy, fz, rx, ry, rz, ux, uy, uz};
+                frame[0] = fx; frame[1] = fy; frame[2] = fz;
+                frame[3] = rx; frame[4] = ry; frame[5] = rz;
+                frame[6] = ux; frame[7] = uy; frame[8] = uz;
 
                 //Carriages seen up close before: their own detail levels, by how many pixels a block covers
                 var key = new CarriageKey(id, i);
@@ -384,7 +416,17 @@ public final class DistantTrainRenderer {
             }
         }
 
+        //Distant Horizons keeps its terrain's depth to itself: copied in before trains are drawn, when there are any
+        if (dhTerrain && (!modelDraws.isEmpty() || !buffer.isCurrentBatchEmpty() || !hullBuffer.isCurrentBatchEmpty()
+                || !dotBuffer.isCurrentBatchEmpty())) {
+            profiler.popPush("lodDepth");
+            DistantHorizonsCompat.writeDepth(event.getProjectionMatrix(), pose);
+        }
+        profiler.popPush("models");
         if (!modelDraws.isEmpty()) drawModels(modelDraws, event.getProjectionMatrix());
+        modelDraws.clear();
+
+        profiler.popPush("boxes");
 
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
         RenderSystem.enableDepthTest();
@@ -410,6 +452,7 @@ public final class DistantTrainRenderer {
             RenderSystem.enableCull();
             RenderSystem.depthMask(true);
         }
+        profiler.pop();
     }
 
     //The 8 corners of a carriage box (bit 0 front, bit 1 right, bit 2 top), grown by `grow` on every side and
@@ -507,14 +550,22 @@ public final class DistantTrainRenderer {
             ShaderInstance shader = RenderSystem.getShader();
             //A modded render type without a shader of its own can't be drawn this way
             if (shader != null) {
+                //Like the game draws its chunks: the shader set up once per layer, then per carriage only its matrix
+                setUpShader(shader, projection, layer.mode());
                 //Chunk shaders add a chunk offset, the matrix already places the model
                 if (shader.CHUNK_OFFSET != null) shader.CHUNK_OFFSET.set(0f, 0f, 0f);
+                shader.apply();
                 for (ModelDraw draw : draws) {
                     VertexBuffer buffer = draw.buffers().get(layer);
                     if (buffer == null) continue;
+                    if (shader.MODEL_VIEW_MATRIX != null) {
+                        shader.MODEL_VIEW_MATRIX.set(draw.modelView());
+                        shader.MODEL_VIEW_MATRIX.upload();
+                    }
                     buffer.bind();
-                    buffer.drawWithShader(draw.modelView(), projection, shader);
+                    buffer.draw();
                 }
+                shader.clear();
             }
             layer.clearRenderState();
         }
@@ -523,6 +574,29 @@ public final class DistantTrainRenderer {
         RenderSystem.setShaderFogEnd(fogEnd);
         RenderSystem.setShaderFogColor(fogColour[0], fogColour[1], fogColour[2], fogColour[3]);
         RenderSystem.setShaderFogShape(fogShape);
+    }
+
+    //What VertexBuffer.drawWithShader sets before each draw, here once for all carriages of a layer
+    private static void setUpShader(ShaderInstance shader, Matrix4f projection, VertexFormat.Mode mode) {
+        for (int i = 0; i < 12; i++) shader.setSampler("Sampler" + i, RenderSystem.getShaderTexture(i));
+        if (shader.PROJECTION_MATRIX != null) shader.PROJECTION_MATRIX.set(projection);
+        if (shader.INVERSE_VIEW_ROTATION_MATRIX != null) shader.INVERSE_VIEW_ROTATION_MATRIX.set(RenderSystem.getInverseViewRotationMatrix());
+        if (shader.COLOR_MODULATOR != null) shader.COLOR_MODULATOR.set(RenderSystem.getShaderColor());
+        if (shader.GLINT_ALPHA != null) shader.GLINT_ALPHA.set(RenderSystem.getShaderGlintAlpha());
+        if (shader.FOG_START != null) shader.FOG_START.set(RenderSystem.getShaderFogStart());
+        if (shader.FOG_END != null) shader.FOG_END.set(RenderSystem.getShaderFogEnd());
+        if (shader.FOG_COLOR != null) shader.FOG_COLOR.set(RenderSystem.getShaderFogColor());
+        if (shader.FOG_SHAPE != null) shader.FOG_SHAPE.set(RenderSystem.getShaderFogShape().getIndex());
+        if (shader.TEXTURE_MATRIX != null) shader.TEXTURE_MATRIX.set(RenderSystem.getTextureMatrix());
+        if (shader.GAME_TIME != null) shader.GAME_TIME.set(RenderSystem.getShaderGameTime());
+        if (shader.SCREEN_SIZE != null) {
+            var window = Minecraft.getInstance().getWindow();
+            shader.SCREEN_SIZE.set((float) window.getWidth(), (float) window.getHeight());
+        }
+        if (shader.LINE_WIDTH != null && (mode == VertexFormat.Mode.LINES || mode == VertexFormat.Mode.LINE_STRIP)) {
+            shader.LINE_WIDTH.set(RenderSystem.getShaderLineWidth());
+        }
+        RenderSystem.setupShaderLights(shader);
     }
 
     //Newest known leading direction of a carriage (from its trailing to its leading anchor), null if unknown
@@ -538,13 +612,14 @@ public final class DistantTrainRenderer {
 
     //Render time as a position in the train's snapshots: 1.5 is halfway from the second to the third. Past the
     // newest it carries on at the measured packet interval, at most MAX_EXTRAPOLATION snapshots ahead.
-    private static double snapshotIndex(List<Double> times, double time) {
-        int last = times.size() - 1;
-        if (time <= times.get(0)) return 0;
+    // times: the first count are the snapshots'.
+    private static double snapshotIndex(double[] times, int count, double time) {
+        int last = count - 1;
+        if (time <= times[0]) return 0;
         for (int s = 0; s < last; s++) {
-            if (time < times.get(s + 1)) return s + (time - times.get(s)) / (times.get(s + 1) - times.get(s));
+            if (time < times[s + 1]) return s + (time - times[s]) / (times[s + 1] - times[s]);
         }
-        return last + Math.min((time - times.get(last)) / interval, MAX_EXTRAPOLATION);
+        return last + Math.min((time - times[last]) / interval, MAX_EXTRAPOLATION);
     }
 
     //One coordinate of an anchor at a snapshot index, on a Catmull-Rom spline through its snapshot positions. The
@@ -555,11 +630,11 @@ public final class DistantTrainRenderer {
     // still[s]: the train stands from point s to the next one (or, for the newest point, from then on). It stays put
     // there, and on the way into such a stop it doesn't pass the stop: the curve would overshoot a hard braking train
     // past it, or run it on ahead of the newest packet, and then pull it back.
-    static double spline(double[] points, double index, boolean[] still) {
-        int n = points.length;
+    // points, still: the first n are the snapshots'.
+    static double spline(double[] points, int n, double index, boolean[] still) {
         if (n == 1) return points[0];
         //e[1..n] are the points, e[0] and e[n+1], e[n+2] their continuation
-        double[] e = new double[n + 3];
+        double[] e = extended;
         System.arraycopy(points, 0, e, 1, n);
         boolean quadratic = n >= 3;
         e[0] = quadratic ? 3 * e[1] - 3 * e[2] + e[3] : 2 * e[1] - e[2];
@@ -572,6 +647,8 @@ public final class DistantTrainRenderer {
         if (i < n - 1 && still[i + 1]) value = Mth.clamp(value, Math.min(p1, p2), Math.max(p1, p2));
         return value;
     }
+
+    private static final double[] extended = new double[MAX_SNAPSHOTS + 3];
 
     //Distance from the camera to the train's closest carriage in this dimension, infinite if none is here
     private static double nearestCarriage(TrainState train, Vec3 cam, ResourceKey<Level> dimension) {
@@ -592,15 +669,6 @@ public final class DistantTrainRenderer {
         double dy = anchors[neighbour + 1] - anchors[anchor + 1];
         double dz = anchors[neighbour + 2] - anchors[anchor + 2];
         return Mth.clamp((Math.sqrt(dx * dx + dy * dy + dz * dz) - COUPLING_GAP) / 2, 0.5, MAX_OVERHANG);
-    }
-
-    //Voxy first, it also merges its terrain into the game's depth buffer. Distant Horizons doesn't, its depth is
-    // written in here, before any train is drawn.
-    private static Lod lodView(Matrix4f projection, Matrix4f pose) {
-        Lod voxy = VoxyCompat.view();
-        if (voxy != null || !DISTANT_HORIZONS) return voxy;
-        DistantHorizonsCompat.writeDepth(projection, pose);
-        return DistantHorizonsCompat.view();
     }
 
     //An LOD mod's terrain this frame: it ends at range (blocks), fog null for none

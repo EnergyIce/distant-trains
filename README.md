@@ -24,6 +24,7 @@ It works on any server running Create, with nothing installed on the server: the
 - **Distant Horizons support**: the same with [Distant Horizons](https://modrinth.com/mod/distanthorizons): its far fog, its LOD range, and its LOD hills in front of trains. Through DH's public API, only when DH is installed. With both installed, Voxy's terrain is the one followed.
 - **Optional server part**: `/distanttrains bake` sends every carriage on the network to your client, so you get detailed LODs of trains you have never been near.
 - **Full-detail carriages on BlueMap**: on servers running [BlueMap Create Track Overlay](https://github.com/EnergyIce/Bluemap-3D-Trackoverlay), your client bakes carriages for the web map, in the background and within its bake budget. Opt out with `bakeModelsForServer`.
+- **Light on resources**. Only carriages on screen are drawn and built. Detailed models are built in the background and within a small time budget per frame, so zooming in or turning towards a busy station doesn't stall the game. Models that haven't been drawn for a while are freed again (detailed models after 30 seconds, everything about a carriage after 5 minutes) and come back from the carriage cache when needed. The mod has its own `distanttrains` entry in the F3 profiler and in Spark.
 - **Settings in Create's style**, with Create's config screen.
 
 ## Requirements
@@ -87,4 +88,4 @@ BlueMap Create Track Overlay bundles a copy of `link/`. Forge loads whichever co
 
 ## License
 
-[MIT](LICENSE). This covers Distant Trains' own code only; Create, Voxy, Forge and Minecraft keep their own licenses.
+[MIT](LICENSE). This covers Distant Trains' own code only; Create, Voxy, Distant Horizons, Forge and Minecraft keep their own licenses.

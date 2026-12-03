@@ -67,7 +67,9 @@ import java.util.LinkedHashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.nio.ByteBuffer;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BiConsumer;
@@ -86,7 +88,12 @@ final class CarriageCache {
     private static final int SETTLE_TICKS = 20;
     //Cosine between the carriage's axis and the train map's direction needed to tell which way round it is (60°)
     private static final double MIN_AGREEMENT = 0.5;
-    private static final Model NONE = new Model(Vec3.ZERO, Direction.NORTH, null, null);
+    private static final Model NONE = new Model(null, Vec3.ZERO, Direction.NORTH, null);
+    //Full detail is freed after this long without being drawn, the shell then still shows. The whole model goes after
+    // MODEL_KEEP, coming back means reading and working it out again. Milliseconds.
+    private static final long FULL_DETAIL_KEEP = 30_000, MODEL_KEEP = 300_000;
+    //Frame time bakes may take, once the first bake of a frame started. At least one bake per frame within the budget.
+    private static final long FRAME_BAKE_NANOS = 2_000_000;
     //Packed light for everything baked: full sky light, no block light. No light data exists out there.
     private static final int DAYLIGHT = LightTexture.pack(0, 15);
     //Mixed into a block's colour as far as its texture is see-through, so glass reads as a dark window
@@ -96,29 +103,54 @@ final class CarriageCache {
     //buffers: L0, the carriage's blocks per render layer, in contraption coordinates. origin: middle of its anchors in
     // contraption coordinates, forward: the contraption direction pointing to its leading end. shell: the lower detail
     // levels, computed in the background (see CarriageShell), uploaded when first needed.
+    // Only what is drawn stays in memory: full detail goes when it wasn't drawn for FULL_DETAIL_KEEP, the whole model
+    // when it wasn't drawn at all for MODEL_KEEP (see sweep). The blocks themselves aren't kept, full detail reads them
+    // from disk again when it's needed.
     static final class Model {
         final Vec3 origin;
         final Direction forward;
+        private final Key key;
         private final CompletableFuture<CarriageShell.Data> analysis;
         private Shell shell;
-        //Kept until full detail is baked, which only happens once the carriage is close enough to need it
-        private CarriageLevel level;
         private Map<RenderType, VertexBuffer> buffers;
+        //Full detail on its way: the stored blocks being read, then their block models tesselated in the background
+        private CompletableFuture<CompoundTag> source;
+        private Tesselation tesselation;
+        private long lastUse = Util.getMillis(), lastFullDetailUse;
 
-        Model(Vec3 origin, Direction forward, CarriageLevel level, CompletableFuture<CarriageShell.Data> analysis) {
+        Model(Key key, Vec3 origin, Direction forward, CompletableFuture<CarriageShell.Data> analysis) {
+            this.key = key;
             this.origin = origin;
             this.forward = forward;
-            this.level = level;
             this.analysis = analysis;
         }
 
-        //Full detail (L0), baked on first use within the bake budget, null until then
+        //Full detail (L0), null until it's ready: read from disk, block models tesselated in the background, then
+        // block entity renderers recorded and uploaded within the bake budget. Empty if there is nothing to draw.
         Map<RenderType, VertexBuffer> fullDetail() {
-            if (buffers == null && level != null && takeBake()) {
-                buffers = bakeFullDetail(level);
-                level = null;
+            lastFullDetailUse = Util.getMillis();
+            if (buffers != null) return buffers;
+            if (tesselation == null) {
+                if (source == null) source = stored(key);
+                if (!source.isDone() || !takeBake()) return null;
+                Parsed parsed = parse(source.join());
+                source = null;
+                if (parsed == null) return buffers = Map.of();
+                tesselation = tesselate(parsed.level());
+                return null;
             }
+            if (!tesselation.blocks().isDone() || !takeBake()) return null;
+            buffers = tesselation.upload();
+            tesselation = null;
             return buffers;
+        }
+
+        private void releaseFullDetail() {
+            if (buffers != null) buffers.values().forEach(VertexBuffer::close);
+            buffers = null;
+            source = null;
+            if (tesselation != null) tesselation.blocks().cancel(false);
+            tesselation = null;
         }
 
         //The lower detail levels, null while the analysis runs (or found nothing to show)
@@ -131,7 +163,7 @@ final class CarriageCache {
         }
 
         void close() {
-            if (buffers != null) buffers.values().forEach(VertexBuffer::close);
+            releaseFullDetail();
             if (shell != null) shell.close();
             if (analysis != null) analysis.cancel(false);
         }
@@ -197,12 +229,17 @@ final class CarriageCache {
     private static final Map<Key, Model> models = new HashMap<>();
     private static final Map<Key, CompletableFuture<CompoundTag>> loading = new HashMap<>();
     private static final Map<Key, CompoundTag> pending = new HashMap<>();
+    //Carriages handed to the disk but not written yet, for reading them back in the meantime
+    private static final Map<Key, CompoundTag> writing = new HashMap<>();
     private static final Set<Key> captured = new HashSet<>();
     private static final Map<RenderType, BufferBuilder> builders = new LinkedHashMap<>();
+    //The tesselation thread's own
+    private static final Map<RenderType, BufferBuilder> tesselationBuilders = new HashMap<>();
     //Bakes (preparing a carriage, its full detail, uploading its lower levels) take milliseconds on the render thread. They are paid from a
     // budget that refills at bakesPerSecond, whatever the frame rate, so at the start of a session, when every train
     // is new and LOD mods load their terrain too, they can't take over the frame.
     private static double bakeBudget;
+    private static long frameBakeStart, nextSweep;
     //The analysis for the lower levels: one thread at the lowest priority, so it takes at most one core and yields to
     // the game and LOD mods
     private static final ExecutorService analysisThread = Executors.newSingleThreadExecutor(runnable -> {
@@ -211,20 +248,61 @@ final class CarriageCache {
         thread.setPriority(Thread.MIN_PRIORITY);
         return thread;
     });
+    //Block models of full detail, tesselated like the game's chunk builders do it: off the render thread, at a
+    // priority that lets a carriage coming closer get its details in time
+    private static final ExecutorService tesselationThread = Executors.newSingleThreadExecutor(runnable -> {
+        Thread thread = new Thread(runnable, "Distant Trains carriage tesselation");
+        thread.setDaemon(true);
+        thread.setPriority(Thread.NORM_PRIORITY - 1);
+        return thread;
+    });
 
     private CarriageCache() {}
 
     //seconds: since the previous frame
     static void startFrame(double seconds) {
         int perSecond = DistantTrainsConfig.client().bakesPerSecond.get();
-        //At most one second's worth saved up, so a pause doesn't end in a burst
+        //At most one second's worth saved up, and FRAME_BAKE_NANOS of it per frame: zooming in turns many carriages
+        // detailed at once, spending all of it in one frame was a freeze
         bakeBudget = Math.min(perSecond, bakeBudget + seconds * perSecond);
+        frameBakeStart = 0;
+        long now = Util.getMillis();
+        if (now >= nextSweep) {
+            nextSweep = now + 1000;
+            sweep(now);
+        }
     }
 
     static boolean takeBake() {
         if (bakeBudget < 1) return false;
+        long now = Util.getNanos();
+        if (frameBakeStart == 0) frameBakeStart = now;
+        else if (now - frameBakeStart > FRAME_BAKE_NANOS) return false;
         bakeBudget--;
         return true;
+    }
+
+    //Frees what wasn't drawn for a while (see Model)
+    private static void sweep(long now) {
+        var iterator = models.values().iterator();
+        while (iterator.hasNext()) {
+            Model model = iterator.next();
+            if (model == NONE) continue;
+            if (now - model.lastUse > MODEL_KEEP) {
+                model.close();
+                iterator.remove();
+            } else if (now - model.lastFullDetailUse > FULL_DETAIL_KEEP) {
+                model.releaseFullDetail();
+            }
+        }
+        //Read for a carriage that wasn't asked for again: read again if it is
+        loading.values().removeIf(CompletableFuture::isDone);
+    }
+
+    //A carriage's stored data: what is still on its way to the disk, else read from it in the background
+    private static CompletableFuture<CompoundTag> stored(Key key) {
+        CompoundTag tag = pending.containsKey(key) ? pending.get(key) : writing.get(key);
+        return tag != null ? CompletableFuture.completedFuture(tag) : CompletableFuture.supplyAsync(() -> read(key), Util.ioPool());
     }
 
     //The carriage's model, null while unknown (never seen, still loading from disk, or waiting to be baked)
@@ -234,7 +312,7 @@ final class CarriageCache {
         if (model == null) {
             CompoundTag tag = pending.get(key);
             if (tag == null) {
-                var future = loading.computeIfAbsent(key, k -> CompletableFuture.supplyAsync(() -> read(k), Util.ioPool()));
+                var future = loading.computeIfAbsent(key, CarriageCache::stored);
                 if (!future.isDone()) return null;
                 loading.remove(key);
                 tag = future.join();
@@ -248,10 +326,12 @@ final class CarriageCache {
                 return null;
             }
             pending.remove(key);
-            model = prepare(tag);
+            model = prepare(key, tag);
             models.put(key, model);
         }
-        return model == NONE ? null : model;
+        if (model == NONE) return null;
+        model.lastUse = Util.getMillis();
+        return model;
     }
 
     //Stores a loaded carriage, once per session. forward: the carriage's leading direction in the world, from the
@@ -339,7 +419,12 @@ final class CarriageCache {
         if (old != null) old.close();
         loading.remove(key);
         pending.put(key, tag);
-        Util.ioPool().execute(() -> write(key, tag));
+        writing.put(key, tag);
+        Util.ioPool().execute(() -> {
+            write(key, tag);
+            //Unless a newer one is on its way already
+            RenderSystem.recordRenderCall(() -> writing.remove(key, tag));
+        });
     }
 
     //Disk format data (with id) of the client's block entity at pos, what the server sent if there is none. Create
@@ -388,7 +473,7 @@ final class CarriageCache {
 
     //Each problem once per block (or render type) and session, with its stack trace, so a block missing from carriage
     // models can be traced in latest.log without flooding it
-    private static final Set<String> warned = new HashSet<>();
+    private static final Set<String> warned = ConcurrentHashMap.newKeySet();
 
     private static void warnOnce(String problem, Object subject, Throwable e) {
         if (warned.add(problem + subject)) LOGGER.warn("{} {} in a carriage model, it will be missing there", problem, subject, e);
@@ -415,6 +500,7 @@ final class CarriageCache {
         models.clear();
         loading.clear();
         pending.clear();
+        writing.clear();
         captured.clear();
         spriteColours.clear();
     }
@@ -486,7 +572,7 @@ final class CarriageCache {
     //A stored carriage's blocks, ready to bake: as a level, with the middle of its bogeys and its leading direction
     record Parsed(CarriageLevel level, Vec3 origin, Direction forward) {}
 
-    private static Model prepare(CompoundTag tag) {
+    private static Model prepare(Key key, CompoundTag tag) {
         Parsed parsed = parse(tag);
         if (parsed == null) return NONE;
         var level = parsed.level();
@@ -496,12 +582,12 @@ final class CarriageCache {
                     warnOnce("Couldn't work out the lower detail levels of", "a carriage", e);
                     return null;
                 });
-        return new Model(parsed.origin(), parsed.forward(), level, analysis);
+        return new Model(key, parsed.origin(), parsed.forward(), analysis);
     }
 
-    //null for data of another format or without blocks
+    //null for data of another format or without blocks, or none
     static Parsed parse(CompoundTag tag) {
-        if (tag.getInt("format") != FORMAT) return null;
+        if (tag == null || tag.getInt("format") != FORMAT) return null;
         var blockLookup = BuiltInRegistries.BLOCK.asLookup();
         ListTag paletteTag = tag.getList("palette", Tag.TAG_COMPOUND);
         BlockState[] palette = new BlockState[paletteTag.size()];
@@ -529,68 +615,126 @@ final class CarriageCache {
         return new Parsed(new CarriageLevel(blocks, entities), bogeyCentre(blocks), Direction.from3DDataValue(tag.getInt("forward")));
     }
 
-    //The carriage's block models, as the game would tesselate them in a chunk, one buffer per render layer
-    private static Map<RenderType, VertexBuffer> bakeFullDetail(CarriageLevel level) {
-        Map<RenderType, VertexBuffer> buffers = new LinkedHashMap<>();
-        record(level, (layer, rendered) -> {
-            VertexBuffer buffer = new VertexBuffer(VertexBuffer.Usage.STATIC);
-            buffer.bind();
-            buffer.upload(rendered);
-            buffers.put(layer, buffer);
+    //Full detail being made: the block models' vertices per render type (tesselation thread), then on the render
+    // thread the block entity renderers added and everything uploaded
+    private record Tesselation(CarriageLevel level, CompletableFuture<Map<RenderType, ByteBuffer>> blocks) {
+        private Map<RenderType, VertexBuffer> upload() {
+            Map<RenderType, ByteBuffer> vertices = blocks.getNow(null);
+            if (vertices == null) return Map.of();
+            Map<RenderType, VertexBuffer> buffers = new LinkedHashMap<>();
+            Set<RenderType> used = new LinkedHashSet<>();
+            MultiBufferSource recorder = recorder(builders, used);
+            vertices.forEach((layer, data) -> ((BufferBuilder) recorder.getBuffer(layer)).putBulkData(data));
+            recordBlockEntities(level, recorder);
+            finish(builders, used, (layer, rendered) -> {
+                VertexBuffer buffer = new VertexBuffer(VertexBuffer.Usage.STATIC);
+                buffer.bind();
+                buffer.upload(rendered);
+                buffers.put(layer, buffer);
+            });
+            VertexBuffer.unbind();
+            return buffers;
+        }
+    }
+
+    //Starts tesselating a carriage's block models in the background. Model data from block entities is taken here,
+    // on the render thread, like the game collects it for its chunk builders.
+    private static Tesselation tesselate(CarriageLevel level) {
+        Map<BlockPos, ModelData> data = modelData(level);
+        var blocks = CompletableFuture.supplyAsync(() -> {
+            Map<RenderType, ByteBuffer> vertices = new LinkedHashMap<>();
+            Set<RenderType> used = new LinkedHashSet<>();
+            try {
+                recordBlocks(level, data, recorder(tesselationBuilders, used));
+                //Copied out, so the builders are free for the next carriage while this one waits for its upload
+                finish(tesselationBuilders, used, (layer, rendered) -> {
+                    ByteBuffer source = rendered.vertexBuffer();
+                    ByteBuffer copy = ByteBuffer.allocate(source.remaining()).put(source).flip();
+                    rendered.release();
+                    vertices.put(layer, copy);
+                });
+            } finally {
+                //Whatever went wrong, the next carriage gets clean builders
+                for (RenderType layer : used) {
+                    if (tesselationBuilders.get(layer).building()) tesselationBuilders.get(layer).discard();
+                }
+            }
+            return vertices;
+        }, tesselationThread).exceptionally(e -> {
+            warnOnce("Couldn't tesselate", "a carriage", e);
+            return null;
         });
-        VertexBuffer.unbind();
-        return buffers;
+        return new Tesselation(level, blocks);
     }
 
     //Tesselates the carriage like a chunk (block models) plus a still picture of its block entity renderers, and hands
     // each render type's vertices to output, which must upload or release them. Render thread.
     static void record(CarriageLevel level, BiConsumer<RenderType, BufferBuilder.RenderedBuffer> output) {
-        var blocks = level.blocks();
-        var entities = level.entities();
-        var dispatcher = Minecraft.getInstance().getBlockRenderer();
-        var random = RandomSource.create();
-        var pose = new PoseStack();
-        //Everything drawn goes into one buffer per render type, in the order the types are first used
         Set<RenderType> used = new LinkedHashSet<>();
-        MultiBufferSource recorder = layer -> {
+        MultiBufferSource recorder = recorder(builders, used);
+        recordBlocks(level, modelData(level), recorder);
+        recordBlockEntities(level, recorder);
+        finish(builders, used, output);
+    }
+
+    //Everything drawn goes into one builder per render type, in the order the types are first used
+    private static MultiBufferSource recorder(Map<RenderType, BufferBuilder> builders, Set<RenderType> used) {
+        return layer -> {
             BufferBuilder builder = builders.computeIfAbsent(layer, l -> new BufferBuilder(l.bufferSize()));
             if (used.add(layer)) builder.begin(layer.mode(), layer.format());
             return builder;
         };
-        for (var block : blocks.entrySet()) {
+    }
+
+    //The block entities' model data, render thread
+    private static Map<BlockPos, ModelData> modelData(CarriageLevel level) {
+        Map<BlockPos, ModelData> data = new HashMap<>();
+        for (var entity : level.entities().entrySet()) {
+            try {
+                data.put(entity.getKey(), entity.getValue().getModelData());
+            } catch (RuntimeException e) {
+                warnOnce("Couldn't get the model data of", entity.getValue().getBlockState().getBlock(), e);
+            }
+        }
+        return data;
+    }
+
+    //Block models, like a chunk. Any thread, as the game's chunk builders.
+    private static void recordBlocks(CarriageLevel level, Map<BlockPos, ModelData> entityData, MultiBufferSource recorder) {
+        var dispatcher = Minecraft.getInstance().getBlockRenderer();
+        var random = RandomSource.create();
+        var pose = new PoseStack();
+        for (var block : level.blocks().entrySet()) {
             BlockPos pos = block.getKey();
             BlockState state = block.getValue();
             //Drawn by their block entity renderer, recorded below
             if (state.getRenderShape() != RenderShape.MODEL) continue;
             var model = dispatcher.getBlockModel(state);
-            //Like a chunk: the block entity's model data, then the model's own additions
-            ModelData data = ModelData.EMPTY;
-            BlockEntity blockEntity = entities.get(pos);
-            if (blockEntity != null) {
-                try {
-                    data = blockEntity.getModelData();
-                } catch (RuntimeException e) {
-                    warnOnce("Couldn't get the model data of", state.getBlock(), e);
+            try {
+                //Like a chunk: the block entity's model data, then the model's own additions
+                ModelData data = model.getModelData(level, pos, state, entityData.getOrDefault(pos, ModelData.EMPTY));
+                random.setSeed(state.getSeed(pos));
+                for (RenderType layer : model.getRenderTypes(state, random, data)) {
+                    pose.pushPose();
+                    pose.translate(pos.getX(), pos.getY(), pos.getZ());
+                    try {
+                        dispatcher.renderBatched(state, pos, level, pose, recorder.getBuffer(layer), true, random, data, layer);
+                    } finally {
+                        pose.popPose();
+                    }
                 }
-            }
-            data = model.getModelData(level, pos, state, data);
-            random.setSeed(state.getSeed(pos));
-            for (RenderType layer : model.getRenderTypes(state, random, data)) {
-                pose.pushPose();
-                pose.translate(pos.getX(), pos.getY(), pos.getZ());
-                try {
-                    dispatcher.renderBatched(state, pos, level, pose, recorder.getBuffer(layer), true, random, data, layer);
-                } catch (RuntimeException e) {
-                    warnOnce("Couldn't bake the model of", state.getBlock(), e);
-                }
-                pose.popPose();
+            } catch (RuntimeException e) {
+                warnOnce("Couldn't bake the model of", state.getBlock(), e);
             }
         }
+    }
 
-        //Blocks drawn by a block entity renderer instead of a model (bogeys, Create's sliding doors, many modded
-        // doors): their renderer draws once into the recorder, a still picture of them
+    //Blocks drawn by a block entity renderer instead of a model (bogeys, Create's sliding doors, many modded doors):
+    // their renderer draws once into the recorder, a still picture of them. Render thread.
+    private static void recordBlockEntities(CarriageLevel level, MultiBufferSource recorder) {
+        var pose = new PoseStack();
         var blockEntityRenderers = Minecraft.getInstance().getBlockEntityRenderDispatcher();
-        for (var entity : entities.entrySet()) {
+        for (var entity : level.entities().entrySet()) {
             BlockEntity blockEntity = entity.getValue();
             var renderer = blockEntityRenderers.getRenderer(blockEntity);
             if (renderer == null || unrecordable(blockEntity)) continue;
@@ -604,7 +748,11 @@ final class CarriageCache {
             }
             pose.popPose();
         }
+    }
 
+    //Ends the used builders and hands their vertices to output
+    private static void finish(Map<RenderType, BufferBuilder> builders, Set<RenderType> used,
+                               BiConsumer<RenderType, BufferBuilder.RenderedBuffer> output) {
         for (RenderType layer : used) {
             BufferBuilder builder = builders.get(layer);
             BufferBuilder.RenderedBuffer rendered;
