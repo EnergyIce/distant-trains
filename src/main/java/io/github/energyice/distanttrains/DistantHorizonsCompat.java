@@ -16,7 +16,9 @@ import com.seibel.distanthorizons.api.methods.events.abstractEvents.DhApiBeforeF
 import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiCancelableEventParam;
 import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiFogRenderParam;
 import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhApiRenderParam;
+import com.seibel.distanthorizons.api.interfaces.world.IDhApiLevelWrapper;
 import com.seibel.distanthorizons.api.objects.math.DhApiMat4f;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.ShaderInstance;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraftforge.client.event.RegisterShadersEvent;
@@ -27,6 +29,7 @@ import org.joml.Matrix4f;
 import org.slf4j.Logger;
 
 import java.io.IOException;
+import java.util.concurrent.Callable;
 
 //Optional Distant Horizons support through its public API. Only touched once DistantTrains has seen DH installed,
 // its classes don't exist otherwise.
@@ -42,6 +45,7 @@ final class DistantHorizonsCompat {
     //This frame's, from DH's render events, cleared at the start of every frame: null when DH drew nothing
     private static Matrix4f inverseDhViewProjection;
     private static DhApiFogRenderParam fog;
+    private static IDhApiLevelWrapper level;
 
     private DistantHorizonsCompat() {}
 
@@ -59,6 +63,7 @@ final class DistantHorizonsCompat {
             if (event.phase != TickEvent.Phase.START) return;
             inverseDhViewProjection = null;
             fog = null;
+            level = null;
         });
         try {
             DhApiEventRegister.on(DhApiBeforeApplyShaderRenderEvent.class, new DhApiBeforeApplyShaderRenderEvent() {
@@ -82,20 +87,42 @@ final class DistantHorizonsCompat {
 
     //DH's matrices are copied right away, the parameter object is reused
     private static void capture(DhApiRenderParam param) {
-        if (param != null) inverseDhViewProjection = joml(param.dhInverseMvmProjectionMatrix);
+        if (param == null) return;
+        inverseDhViewProjection = joml(param.dhInverseMvmProjectionMatrix);
+        level = param.clientLevelWrapper;
     }
 
-    //What DH renders this frame, null when it isn't installed, has rendering off, or isn't a version this adapter knows
+    //What DH renders this frame, null when it drew nothing, has rendering off, or isn't a version this adapter knows
     static DistantTrainRenderer.Lod view() {
-        if (!available) return null;
+        if (!available || level == null) return null;
         try {
             var configs = DhApi.Delayed.configs;
             if (configs == null || !configs.graphics().renderingEnabled().getValue()) return null;
             double range = configs.graphics().chunkRenderDistance().getValue() * 16.0;
-            return new DistantTrainRenderer.Lod(range, fog == null ? null : fog(fog, range));
+            return new DistantTrainRenderer.Lod(range, fog == null ? null : fog(fog, range),
+                    new Terrain(Minecraft.getInstance().level, level));
         } catch (RuntimeException | LinkageError e) {
             disable(e);
             return null;
+        }
+    }
+
+    //world: the game's, DH may wrap the same one again
+    private record Terrain(Object world, IDhApiLevelWrapper level) implements LodTerrain.Source {
+        @Override
+        public Callable<Boolean> lookup(int x, int z) {
+            return () -> {
+                var repo = DhApi.Delayed.terrainRepo;
+                //DH demands a cache, it only helps when asking for many columns of the same place
+                try (var cache = repo.createSoftCache()) {
+                    var column = repo.getColumnDataAtBlockPos(level, x, z, cache);
+                    if (!column.success || column.payload == null) return false;
+                    for (var point : column.payload) {
+                        if (point != null && point.blockStateWrapper != null && !point.blockStateWrapper.isAir()) return true;
+                    }
+                    return false;
+                }
+            };
         }
     }
 

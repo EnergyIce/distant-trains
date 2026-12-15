@@ -43,6 +43,7 @@ import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.DoubleUnaryOperator;
@@ -92,13 +93,13 @@ public final class DistantTrainRenderer {
     private static final List<TrainState> states = new ArrayList<>();
     private static final List<ModelDraw> modelDraws = new ArrayList<>();
     private static double[] times = new double[MAX_SNAPSHOTS], points = new double[MAX_SNAPSHOTS], anchors = new double[0];
-    private static boolean[] still = new boolean[MAX_SNAPSHOTS], here = new boolean[0];
+    private static boolean[] still = new boolean[MAX_SNAPSHOTS], here = new boolean[0], shown = new boolean[0];
     private static final double[] frame = new double[9];
     private static final float[] corners = new float[24];
 
     private record CarriageKey(UUID train, int index) {}
 
-    //backwards: the train drives towards its last carriage, Create's map puts the head sprite there then
+    //backwards: the train drives towards its last carriage (see backwards)
     //waiting: Create reports the train standing at a signal (it only does once the train has stopped)
     private record TrainState(float[] positions, List<ResourceKey<Level>> dimensions, boolean backwards, boolean waiting) {}
 
@@ -108,6 +109,8 @@ public final class DistantTrainRenderer {
     private static final ArrayDeque<Snapshot> snapshots = new ArrayDeque<>();
     //Last detail level per seen carriage, for the hysteresis in level()
     private static final Map<CarriageKey, Integer> levels = new HashMap<>();
+    //Carriages that were on visible terrain last time that was known (see onTerrain)
+    private static final Set<CarriageKey> onTerrain = new HashSet<>();
     private static double lastArrival;
     //Start of the previous frame, for the bake budget (CarriageCache.startFrame)
     private static double lastFrame = Double.NaN;
@@ -119,7 +122,7 @@ public final class DistantTrainRenderer {
     private static double renderDelay, nearDelay, nearBand, boxWidth, boxHeight, dotPixels, outlinePixels, depthBias,
             hysteresis, boxMinPixels;
     private static final double[] levelLimits = new double[4];
-    private static boolean showDots, unseenBoxes, lodFog, lodRange;
+    private static boolean showDots, unseenBoxes, lodFog;
     private static final boolean DISTANT_HORIZONS = ModList.get().isLoaded("distanthorizons");
 
     private DistantTrainRenderer() {}
@@ -143,7 +146,6 @@ public final class DistantTrainRenderer {
         showDots = config.dots.get();
         unseenBoxes = config.unseenBoxes.get();
         lodFog = config.lodFog.get();
-        lodRange = config.lodRange.get();
     }
 
     @SubscribeEvent
@@ -159,6 +161,8 @@ public final class DistantTrainRenderer {
         TrainMapSyncClient.stopRequesting();
         snapshots.clear();
         levels.clear();
+        onTerrain.clear();
+        LodTerrain.clear();
         CarriageCache.clear();
     }
 
@@ -172,15 +176,17 @@ public final class DistantTrainRenderer {
     // straight from the previous to the latest packet stops and jumps whenever one is early or late
     private static void addSnapshot(double now) {
         Map<UUID, TrainState> trains = new HashMap<>();
+        Snapshot last = snapshots.peekLast();
         for (var train : TrainMapSyncClient.currentData.entrySet()) {
             var entry = train.getValue();
             if (entry.positions == null || entry.dimensions == null) continue;
             //Create mutates the previous positions array on dimension changes, keep our own copy
             boolean waiting = entry.signalState != null && entry.signalState != TrainMapSync.SignalState.NOT_WAITING;
-            trains.put(train.getKey(), new TrainState(entry.positions.clone(), entry.dimensions, entry.backwards, waiting));
+            TrainState before = last == null ? null : last.trains().get(train.getKey());
+            trains.put(train.getKey(), new TrainState(entry.positions.clone(), entry.dimensions,
+                    backwards(before, entry), waiting));
         }
 
-        Snapshot last = snapshots.peekLast();
         double time;
         if (last == null || now - lastArrival > RESET_GAP) {
             snapshots.clear();
@@ -197,7 +203,26 @@ public final class DistantTrainRenderer {
         snapshots.addLast(new Snapshot(time, trains));
         //Trains gone (taken apart, or the world changed) don't need their levels any more
         levels.keySet().removeIf(key -> !trains.containsKey(key.train()));
+        onTerrain.removeIf(key -> !trains.containsKey(key.train()));
         if (snapshots.size() > MAX_SNAPSHOTS) snapshots.removeFirst();
+    }
+
+    //Whether a train drives towards its last carriage. Create only keeps track of that on schedules, not for trains
+    // driven by hand, so it is read off the movement since the snapshot before: along the first carriage or against
+    // it. A standing train keeps its direction, one that hasn't moved yet has Create's.
+    private static boolean backwards(TrainState before, TrainMapSync.TrainMapSyncEntry now) {
+        if (before == null) return now.backwards;
+        float[] from = before.positions(), to = now.positions;
+        if (from.length != to.length || to.length < 6 || before.dimensions().isEmpty() || now.dimensions.isEmpty()
+                || !Objects.equals(before.dimensions().get(0), now.dimensions.get(0))) return before.backwards();
+        double along = 0, length = 0;
+        for (int k = 0; k < 3; k++) {
+            double axis = to[k] - to[k + 3];
+            along += (to[k] - from[k]) * axis;
+            length += axis * axis;
+        }
+        //Less than a centimetre is rounding, far from the world's origin
+        return Math.abs(along) < 0.01 * Math.sqrt(length) || length == 0 ? before.backwards() : along < 0;
     }
 
     @SubscribeEvent
@@ -247,12 +272,14 @@ public final class DistantTrainRenderer {
         // by the same factor: same spot and size on screen, still clipped and depth tested
         double maxDistance = mc.gameRenderer.getDepthFar() * 0.99;
         var dimension = mc.level.dimension();
-        //With an LOD mod, trains end where its terrain ends and fade into its fog. Without one there is nothing
-        // past the render distance to match, so trains show at any distance, unfogged. Voxy first: it merges its
-        // terrain into the game's depth buffer. Distant Horizons doesn't, its depth is written in below.
+        //Trains show where terrain does and fade into its fog: the LOD mod's, or without one the game's own. Voxy
+        // first: it merges its terrain into the game's depth buffer. Distant Horizons doesn't, its depth is written
+        // in below.
         Lod lod = VoxyCompat.view();
         boolean dhTerrain = lod == null && DISTANT_HORIZONS && (lod = DistantHorizonsCompat.view()) != null;
-        fog = lod == null || !lodFog ? null : lod.fog();
+        boolean gameTerrain = lod == null;
+        if (gameTerrain) lod = gameTerrain(mc);
+        fog = gameTerrain || lodFog ? lod.fog() : null;
         //What's on screen: carriages elsewhere are neither drawn nor baked (zooming in turned all of them detailed)
         var culling = new FrustumIntersection(new Matrix4f(event.getProjectionMatrix()).mul(pose));
 
@@ -265,13 +292,18 @@ public final class DistantTrainRenderer {
         for (var train : snapshots.peekLast().trains().entrySet()) {
             UUID id = train.getKey();
             CarriageCache.trainSeen(id);
+            TrainState next = train.getValue();
+            double nearest = nearestCarriage(next, cam, dimension);
+            //Most trains of a big network end here: in another dimension, or where no terrain shows
+            if (nearest > lod.range()) continue;
+            int carriages = Math.min(next.positions().length / 6, next.dimensions().size());
+            if (!findShown(mc, lod, id, next, carriages)) continue;
             //Far away the train is drawn renderDelay intervals in the past, smooth even when packets come late.
             // Coming up to the real carriages that delay would put it many blocks behind them, so it slides towards
             // nearDelay on the way in, one time for the whole train so its carriages stay together.
-            double near = 1 - Mth.clamp((nearestCarriage(train.getValue(), cam, dimension) - entityRange) / nearBand, 0, 1);
+            double near = 1 - Mth.clamp((nearest - entityRange) / nearBand, 0, 1);
             double renderTime = now - Mth.lerp(near, interval * renderDelay, nearDelay);
             //The train's snapshots, oldest first, as far back as it kept the same carriages
-            TrainState next = train.getValue();
             states.clear();
             for (Snapshot snapshot : snapshots) {
                 TrainState state = snapshot.trains().get(id);
@@ -293,7 +325,6 @@ public final class DistantTrainRenderer {
             var clientTrain = CreateClient.RAILWAYS.trains.get(train.getKey());
             int colourIndex = clientTrain == null ? 0 : MapColours.index(clientTrain.mapColorIndex);
             int colour = MapColours.WALLS[colourIndex], outline = MapColours.OUTLINES[colourIndex];
-            int carriages = Math.min(next.positions().length / 6, next.dimensions().size());
             //Interpolated anchors relative to the camera, laid out like Create's: leading xyz, trailing xyz per
             // carriage. Boxes are sized against their neighbours, so all of them first.
             if (anchors.length < carriages * 6) anchors = new double[carriages * 6];
@@ -318,14 +349,13 @@ public final class DistantTrainRenderer {
             //The carriage the train drives towards gets a white end
             int head = next.backwards() ? carriages - 1 : 0;
             for (int i = 0; i < carriages; i++) {
-                if (!here[i] || loaded.contains(new CarriageKey(train.getKey(), i))) continue;
+                if (!here[i] || !shown[i] || loaded.contains(new CarriageKey(train.getKey(), i))) continue;
                 int a = i * 6;
                 double fx = anchors[a] - anchors[a + 3], fy = anchors[a + 1] - anchors[a + 4], fz = anchors[a + 2] - anchors[a + 5];
                 double anchorDistance = Math.sqrt(fx * fx + fy * fy + fz * fz);
                 double cx = (anchors[a] + anchors[a + 3]) / 2, cy = (anchors[a + 1] + anchors[a + 4]) / 2, cz = (anchors[a + 2] + anchors[a + 5]) / 2;
                 double distance = Math.sqrt(cx * cx + cy * cy + cz * cz);
-                //No terrain out there to put the train on
-                if (lod != null && lodRange && distance > lod.range()) continue;
+                if (distance > lod.range()) continue;
                 float fogAmount = fog == null ? 0 : fog.amount(cx, cy + boxHeight / 2, cz);
                 if (fogAmount >= 0.999f) continue;
                 double pixel = distance * pixelSize;
@@ -526,7 +556,7 @@ public final class DistantTrainRenderer {
     }
 
     //Carriage models with the game's own chunk layers and shaders, so they look like terrain. Fog: the shaders
-    // only know vanilla's, so the LOD mod's is put in its place for these draws (linear, without its curve).
+    // only know vanilla's, so the terrain's is put in its place for these draws (linear, without its curve).
     private static void drawModels(List<ModelDraw> draws, Matrix4f projection) {
         float fogStart = RenderSystem.getShaderFogStart(), fogEnd = RenderSystem.getShaderFogEnd();
         float[] fogColour = RenderSystem.getShaderFogColor().clone();
@@ -537,7 +567,7 @@ public final class DistantTrainRenderer {
             RenderSystem.setShaderFogColor(fog.colour()[0], fog.colour()[1], fog.colour()[2]);
             RenderSystem.setShaderFogShape(fog.shape() == Fog.Shape.SPHERE ? FogShape.SPHERE : FogShape.CYLINDER);
         } else {
-            //No LOD mod: no fog, vanilla's would hide everything past the render distance
+            //No fog, the game's would hide everything past the render distance
             RenderSystem.setShaderFogStart(Float.MAX_VALUE);
             RenderSystem.setShaderFogEnd(Float.MAX_VALUE);
         }
@@ -671,10 +701,43 @@ public final class DistantTrainRenderer {
         return Mth.clamp((Math.sqrt(dx * dx + dy * dy + dz * dz) - COUPLING_GAP) / 2, 0.5, MAX_OVERHANG);
     }
 
-    //An LOD mod's terrain this frame: it ends at range (blocks), fog null for none
-    record Lod(double range, Fog fog) {}
+    //The terrain drawn this frame: it ends at range (blocks), fog null for none. lodTerrain: where the LOD mod has any
+    // within that range, null without one.
+    record Lod(double range, Fog fog, LodTerrain.Source lodTerrain) {}
 
-    //An LOD mod's fog, so carriages fade exactly like the terrain they're on. colour: rgb 0..1. curve: the fog amount
+    //Without an LOD mod, or while it draws nothing: the game's render distance and fog
+    private static Lod gameTerrain(Minecraft mc) {
+        float start = RenderSystem.getShaderFogStart(), end = RenderSystem.getShaderFogEnd();
+        Fog fog = end - start > 1 ? VoxyCompat.fog(start, end, RenderSystem.getShaderFogColor().clone(), 1, 0) : null;
+        return new Lod(mc.options.getEffectiveRenderDistance() * 16, fog, null);
+    }
+
+    //Works out which of a train's carriages are on terrain that shows (shown), false if none are
+    private static boolean findShown(Minecraft mc, Lod lod, UUID id, TrainState train, int carriages) {
+        if (shown.length < carriages) shown = new boolean[carriages];
+        boolean any = false;
+        float[] p = train.positions();
+        for (int i = 0; i < carriages; i++) {
+            int a = i * 6;
+            shown[i] = mc.level.dimension().equals(train.dimensions().get(i)) && onTerrain(mc, lod, new CarriageKey(id, i),
+                    Mth.floor((p[a] + p[a + 3]) / 2), Mth.floor((p[a + 2] + p[a + 5]) / 2));
+            any |= shown[i];
+        }
+        return any;
+    }
+
+    //Whether the game or the LOD mod has terrain at a carriage's place. While the LOD mod hasn't answered yet, the
+    // carriage stays as it was: running into the next cell doesn't make it blink.
+    private static boolean onTerrain(Minecraft mc, Lod lod, CarriageKey carriage, int x, int z) {
+        Boolean terrain = mc.level.getChunkSource().hasChunk(x >> 4, z >> 4) ? Boolean.TRUE
+                : lod.lodTerrain() == null ? Boolean.FALSE : LodTerrain.at(lod.lodTerrain(), x, z);
+        if (terrain == null) return onTerrain.contains(carriage);
+        if (terrain) onTerrain.add(carriage);
+        else onTerrain.remove(carriage);
+        return terrain;
+    }
+
+    //The terrain's fog, so carriages fade exactly like the terrain they're on. colour: rgb 0..1. curve: the fog amount
     // at t, the distance's fraction from start to end, not clamped.
     record Fog(float start, float end, float[] colour, Shape shape, DoubleUnaryOperator curve) {
         //How distance is measured: straight, vanilla's cylinder (horizontal or vertical, whichever is larger), or

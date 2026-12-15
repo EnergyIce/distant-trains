@@ -10,6 +10,7 @@ import org.slf4j.Logger;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.concurrent.Callable;
 
 //Optional Voxy support, through reflection so this jar contains no Voxy code and doesn't need Voxy at all.
 // Voxy switches vanilla fog off and fogs its LODs itself, from the vanilla fog start out to its LOD render distance.
@@ -20,7 +21,8 @@ final class VoxyCompat {
 
     private static boolean available = ModList.get().isLoaded("voxy");
     private static Field config, renderDistance, fogIntensity, fogDensity, environmentalFog;
-    private static Method renderingEnabled, renderSystem, fogStart, fogEnd, fogColour;
+    private static Method renderingEnabled, renderSystem, fogStart, fogEnd, fogColour, engine,
+            holdWorld, releaseWorld, acquireSection, releaseSection, sectionChildren;
 
     static {
         if (available) {
@@ -38,6 +40,14 @@ final class VoxyCompat {
                 fogStart = renderSystemClass.getMethod("getCapturedFogStart");
                 fogEnd = renderSystemClass.getMethod("getCapturedFogEnd");
                 fogColour = renderSystemClass.getMethod("getCapturedFogColor");
+                engine = renderSystemClass.getMethod("getEngine");
+                Class<?> engineClass = Class.forName("me.cortex.voxy.common.world.WorldEngine", false, loader);
+                holdWorld = engineClass.getMethod("acquireRef");
+                releaseWorld = engineClass.getMethod("releaseRef");
+                acquireSection = engineClass.getMethod("acquireIfExists", int.class, int.class, int.class, int.class);
+                Class<?> sectionClass = Class.forName("me.cortex.voxy.common.world.WorldSection", false, loader);
+                releaseSection = sectionClass.getMethod("release");
+                sectionChildren = sectionClass.getMethod("getNonEmptyChildren");
             } catch (ReflectiveOperationException | LinkageError e) {
                 disable(e);
             }
@@ -46,7 +56,7 @@ final class VoxyCompat {
 
     private VoxyCompat() {}
 
-    //null when Voxy isn't installed, has rendering turned off, or isn't a version this adapter knows
+    //null when Voxy isn't installed, has rendering turned off, is still starting, or isn't a version this adapter knows
     static DistantTrainRenderer.Lod view() {
         if (!available) return null;
         try {
@@ -57,11 +67,8 @@ final class VoxyCompat {
             }
             Object system = renderSystem.invoke(null);
             if (system == null) {
-                //Still starting up, no LOD terrain yet: trains only where the game itself draws terrain, instead of
-                // all over an empty horizon while Voxy needs every frame it can get
-                report("starting, trains limited to the render distance");
-                double range = Minecraft.getInstance().options.getEffectiveRenderDistance() * 16;
-                return new DistantTrainRenderer.Lod(range, null);
+                report("starting, no LOD terrain yet");
+                return null;
             }
             double range = renderDistance.getFloat(voxyConfig) * BLOCKS_PER_RENDER_DISTANCE;
             boolean fogOn = environmentalFog.getBoolean(voxyConfig);
@@ -70,15 +77,50 @@ final class VoxyCompat {
             report("LOD range " + Math.round(range) + ", fog " + (fogOn ? "on" : "off") + " from " + Math.round(start)
                     + " to " + Math.round(end) + ", intensity " + intensity + ", density " + density);
             boolean fog = fogOn && Math.abs(end - start) > 1;
-            return new DistantTrainRenderer.Lod(range, fog ? fog(start, end, (float[]) fogColour.invoke(system), intensity, density) : null);
+            return new DistantTrainRenderer.Lod(range,
+                    fog ? fog(start, end, (float[]) fogColour.invoke(system), intensity, density) : null,
+                    new Terrain(engine.invoke(system)));
         } catch (ReflectiveOperationException | RuntimeException e) {
             disable(e);
             return null;
         }
     }
 
-    //Voxy's LOD fog (post/blit_texture_depth_cutout.frag): smoothstep, bent by density, scaled by intensity
-    private static DistantTrainRenderer.Fog fog(float start, float end, float[] colour, float intensity, float density) {
+    //Voxy keeps its terrain in sections of 32 blocks and mip levels of them, level 2 covers 128. Each section knows
+    // which of its 8 halves have anything in them: those are the 64 block cells. Child bits: 1 x, 2 z, 4 y.
+    // world: Voxy's engine for the level it renders.
+    private record Terrain(Object world) implements LodTerrain.Source {
+        private static final int LEVEL = 2, SECTION_BITS = LodTerrain.CELL_BITS + 1;
+
+        @Override
+        public Callable<Boolean> lookup(int x, int z) throws ReflectiveOperationException {
+            var level = Minecraft.getInstance().level;
+            int bottom = level.getMinBuildHeight() >> SECTION_BITS, top = (level.getMaxBuildHeight() - 1) >> SECTION_BITS;
+            int column = (x >> LodTerrain.CELL_BITS & 1) | (z >> LodTerrain.CELL_BITS & 1) << 1;
+            int cell = 1 << column | 1 << (column | 4);
+            //Voxy doesn't close a world that is held. Held from here on, not from when the lookup runs: now, with its
+            // renderer up, the world is open for sure
+            holdWorld.invoke(world);
+            return () -> {
+                try {
+                    for (int y = bottom; y <= top; y++) {
+                        Object section = acquireSection.invoke(world, LEVEL, x >> SECTION_BITS, y, z >> SECTION_BITS);
+                        if (section == null) continue;
+                        int children = (byte) sectionChildren.invoke(section);
+                        releaseSection.invoke(section);
+                        if ((children & cell) != 0) return true;
+                    }
+                    return false;
+                } finally {
+                    releaseWorld.invoke(world);
+                }
+            };
+        }
+    }
+
+    //Voxy's LOD fog (post/blit_texture_depth_cutout.frag): smoothstep, bent by density, scaled by intensity. With
+    // density 0 and intensity 1 it is the game's own.
+    static DistantTrainRenderer.Fog fog(float start, float end, float[] colour, float intensity, float density) {
         var shape = RenderSystem.getShaderFogShape() == FogShape.CYLINDER
                 ? DistantTrainRenderer.Fog.Shape.CYLINDER : DistantTrainRenderer.Fog.Shape.SPHERE;
         return new DistantTrainRenderer.Fog(start, end, colour, shape, t -> {

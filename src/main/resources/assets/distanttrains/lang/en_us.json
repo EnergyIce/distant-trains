@@ -28,7 +28,6 @@
   "distanttrains.configuration.handoverDistance": "Handover Distance (blocks)",
   "distanttrains.configuration.lodMods": "LOD Mods",
   "distanttrains.configuration.lodFog": "Use LOD Fog",
-  "distanttrains.configuration.limitToLodRange": "Limit to LOD Range",
   "distanttrains.configuration.depthBias": "Depth Bias",
   "distanttrains.configuration.carriageCache": "Carriage Cache",
   "distanttrains.configuration.storeCarriages": "Store Seen Carriages",

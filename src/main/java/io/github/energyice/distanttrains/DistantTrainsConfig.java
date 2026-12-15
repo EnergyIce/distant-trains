@@ -119,8 +119,6 @@ public final class DistantTrainsConfig {
                 "Working together with LOD mods (Voxy, Distant Horizons).");
         public final ConfigBool lodFog = b(true, "lodFog",
                 "Fade trains into the LOD mod's distance fog, like its terrain.");
-        public final ConfigBool lodRange = b(true, "limitToLodRange",
-                "Hide trains past the LOD mod's render distance, where there is no terrain to put them on.");
         public final ConfigFloat depthBias = f(2, 0, 32, "depthBias",
                 "Depth buffer steps far away trains are drawn closer to the camera.",
                 "Higher stops them flickering into the ground, but lets them show through hills just in front of them.");
