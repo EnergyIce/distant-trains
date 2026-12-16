@@ -6,6 +6,8 @@ import com.mojang.logging.LogUtils;
 import net.minecraft.client.Minecraft;
 import net.minecraft.util.Mth;
 import net.minecraftforge.fml.ModList;
+import org.joml.Matrix4d;
+import org.joml.Matrix4f;
 import org.slf4j.Logger;
 
 import java.lang.reflect.Field;
@@ -18,11 +20,14 @@ import java.util.concurrent.Callable;
 final class VoxyCompat {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static final double BLOCKS_PER_RENDER_DISTANCE = 32 * 16;
+    //Voxy's far plane (VoxyRenderSystem.computeProjectionMat)
+    private static final float FAR = 16 * 3000;
 
     private static boolean available = ModList.get().isLoaded("voxy");
-    private static Field config, renderDistance, fogIntensity, fogDensity, environmentalFog;
+    private static Field config, renderDistance, fogIntensity, fogDensity, environmentalFog, subdivision,
+            pipeline, framebuffer, textureId, viewProjection;
     private static Method renderingEnabled, renderSystem, fogStart, fogEnd, fogColour, engine,
-            holdWorld, releaseWorld, acquireSection, releaseSection, sectionChildren;
+            renderProperties, zeroToOneDepth, depthTexture, viewport, holdWorld, releaseWorld, acquireSection, releaseSection, sectionChildren;
 
     static {
         if (available) {
@@ -34,6 +39,7 @@ final class VoxyCompat {
                 fogIntensity = configClass.getField("fogIntensity");
                 fogDensity = configClass.getField("fogDensity");
                 environmentalFog = configClass.getField("useEnvironmentalFog");
+                subdivision = configClass.getField("subDivisionSize");
                 renderingEnabled = configClass.getMethod("isRenderingEnabled");
                 renderSystem = Class.forName("me.cortex.voxy.client.core.IGetVoxyRenderSystem", false, loader).getMethod("getNullable");
                 Class<?> renderSystemClass = Class.forName("me.cortex.voxy.client.core.VoxyRenderSystem", false, loader);
@@ -41,6 +47,16 @@ final class VoxyCompat {
                 fogEnd = renderSystemClass.getMethod("getCapturedFogEnd");
                 fogColour = renderSystemClass.getMethod("getCapturedFogColor");
                 engine = renderSystemClass.getMethod("getEngine");
+                Class<?> propertiesClass = Class.forName("me.cortex.voxy.client.core.RenderProperties", false, loader);
+                renderProperties = propertiesClass.getMethod("getRenderProperties");
+                zeroToOneDepth = propertiesClass.getMethod("isZero2One");
+                pipeline = renderSystemClass.getDeclaredField("pipeline");
+                pipeline.setAccessible(true);
+                framebuffer = pipeline.getType().getField("fb");
+                depthTexture = framebuffer.getType().getMethod("getDepthTex");
+                textureId = depthTexture.getReturnType().getField("id");
+                viewport = renderSystemClass.getMethod("getViewport");
+                viewProjection = viewport.getReturnType().getField("MVP");
                 Class<?> engineClass = Class.forName("me.cortex.voxy.common.world.WorldEngine", false, loader);
                 holdWorld = engineClass.getMethod("acquireRef");
                 releaseWorld = engineClass.getMethod("releaseRef");
@@ -73,17 +89,37 @@ final class VoxyCompat {
             double range = renderDistance.getFloat(voxyConfig) * BLOCKS_PER_RENDER_DISTANCE;
             boolean fogOn = environmentalFog.getBoolean(voxyConfig);
             float start = (float) fogStart.invoke(system), end = (float) fogEnd.invoke(system);
+            if ((boolean) zeroToOneDepth.invoke(renderProperties.invoke(null))) {
+                start = shownAt(start);
+                end = shownAt(end);
+            }
             float intensity = fogIntensity.getFloat(voxyConfig), density = fogDensity.getFloat(voxyConfig);
             report("LOD range " + Math.round(range) + ", fog " + (fogOn ? "on" : "off") + " from " + Math.round(start)
                     + " to " + Math.round(end) + ", intensity " + intensity + ", density " + density);
             boolean fog = fogOn && Math.abs(end - start) > 1;
             return new DistantTrainRenderer.Lod(range,
                     fog ? fog(start, end, (float[]) fogColour.invoke(system), intensity, density) : null,
-                    new Terrain(engine.invoke(system)));
+                    new Terrain(engine.invoke(system)), depth(system), false, subdivision.getFloat(voxyConfig) / 64);
         } catch (ReflectiveOperationException | RuntimeException e) {
             disable(e);
             return null;
         }
+    }
+
+    //Voxy's terrain depth this frame, null before it has drawn any. OpenGL's usual -1..1, whatever Voxy makes of it.
+    private static TrainDepth.Source depth(Object system) throws ReflectiveOperationException {
+        Object view = viewport.invoke(system), texture = depthTexture.invoke(framebuffer.get(pipeline.get(system)));
+        if (view == null || texture == null) return null;
+        return new TrainDepth.Source(textureId.getInt(texture), new Matrix4d((Matrix4f) viewProjection.get(view)).invert(), false);
+    }
+
+    //The distance at which Voxy's terrain really has the fog meant for a distance. Voxy works out how far away terrain
+    // is from its depth buffer, as if OpenGL's depth range were set to 0..1, which it never does. So it takes terrain
+    // for up to twice as far away as it is: 1/seen = (1/real + 1/FAR) / 2. With a fog end of 8256 blocks, terrain is
+    // gone at 4516, and trains beyond stood out as dark specks.
+    // shortcut: in between start and end this is off by up to 3% fog, do it per distance if trains ever stand out.
+    private static float shownAt(float distance) {
+        return FAR * distance / (2 * FAR - distance);
     }
 
     //Voxy keeps its terrain in sections of 32 blocks and mip levels of them, level 2 covers 128. Each section knows

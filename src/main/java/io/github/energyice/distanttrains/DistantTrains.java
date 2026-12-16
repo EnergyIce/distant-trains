@@ -27,8 +27,9 @@ public class DistantTrains {
     private static final class Client {
         static void register(ModLoadingContext context) {
             ModelLink.clientBaker = ModelBaker::onBakeModel;
+            FMLJavaModLoadingContext.get().getModEventBus().addListener(TrainDepth::registerShader);
             //Only touched with Distant Horizons present, its classes don't exist otherwise
-            if (ModList.get().isLoaded("distanthorizons")) DistantHorizonsCompat.register(FMLJavaModLoadingContext.get().getModEventBus());
+            if (ModList.get().isLoaded("distanthorizons")) DistantHorizonsCompat.register();
             //Create's config screen, for the Config button in the mod list
             context.registerExtensionPoint(ConfigScreenHandler.ConfigScreenFactory.class,
                     () -> new ConfigScreenHandler.ConfigScreenFactory((mc, parent) -> new BaseConfigScreen(parent, MOD_ID)));

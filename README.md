@@ -1,6 +1,6 @@
 # Distant Trains
 
-A Forge 1.20.1 add-on for [Create](https://github.com/Creators-of-Create/Create) that puts Create trains on the terrain of your LOD mod ([Voxy](https://github.com/EnergyIce/voxy) or [Distant Horizons](https://modrinth.com/mod/distanthorizons)). They move smoothly along their tracks, get more detailed as they come closer, and hand over seamlessly to the real train once it loads in.
+A Forge 1.20.1 add-on for [Create](https://github.com/Creators-of-Create/Create) that puts Create trains on the terrain of your LOD mod ([Voxy Rework](https://github.com/EnergyIce/voxy-rework) or [Distant Horizons](https://modrinth.com/mod/distanthorizons)). They move smoothly along their tracks, get more detailed as they come closer, and hand over seamlessly to the real train once it loads in.
 
 It works on any server running Create, with nothing installed on the server: the train positions come from the data Create already sends for its map integrations (Xaero's, JourneyMap, FTB Chunks).
 
@@ -20,8 +20,8 @@ It works on any server running Create, with nothing installed on the server: the
 
   Carriages you have never seen up close show as boxes in the style of Create's train map (white roof, the train's map colour, outline, a white front end in driving direction), then as dots.
 - **Copycats and Framed Blocks** show the block they imitate, Steam 'n' Rails bogeys their style.
-- **Voxy support** ([1.20.1 Forge backport](https://github.com/EnergyIce/voxy)): trains fade into Voxy's distance fog like its terrain, only show where it has LOD terrain and are hidden behind distant LOD hills. This goes through reflection only, the mod contains no Voxy code and runs fine without it.
-- **Distant Horizons support**: the same with [Distant Horizons](https://modrinth.com/mod/distanthorizons): its far fog, its LOD terrain, and its hills in front of trains. Through DH's public API, only when DH is installed. With both installed, Voxy's terrain is the one followed.
+- **Voxy support** ([Voxy Rework](https://github.com/EnergyIce/voxy-rework)): trains fade into Voxy's distance fog like its terrain, only show where it has LOD terrain and are hidden behind its hills and in tunnels under it, also far away and zoomed in. This goes through reflection only, the mod contains no Voxy code and runs fine without it.
+- **Distant Horizons support**: the same with [Distant Horizons](https://modrinth.com/mod/distanthorizons): its far fog, its LOD terrain, and its hills and tunnels hiding trains. Through DH's public API, only when DH is installed. With both installed, Voxy's terrain is the one followed.
 - **Optional server part**: `/distanttrains bake` sends every carriage on the network to your client, so you get detailed LODs of trains you have never been near.
 - **Full-detail carriages on BlueMap**: on servers running [BlueMap Create Track Overlay](https://github.com/EnergyIce/Bluemap-3D-Trackoverlay), your client bakes carriages for the web map, in the background and within its bake budget. Opt out with `bakeModelsForServer`.
 - **Light on resources**. Trains where no terrain shows are skipped right away, and only carriages on screen are drawn and built. Detailed models are built in the background and within a small time budget per frame, so zooming in or turning towards a busy station doesn't stall the game. Models that haven't been drawn for a while are freed again (detailed models after 30 seconds, everything about a carriage after 5 minutes) and come back from the carriage cache when needed. The mod has its own `distanttrains` entry in the F3 profiler and in Spark.
@@ -32,7 +32,7 @@ It works on any server running Create, with nothing installed on the server: the
 - Minecraft 1.20.1 with Forge 47 or newer
 - Create 6.0 or newer, on the client and the server
 
-For trains beyond the render distance, one LOD mod: [Voxy for Forge 1.20.1](https://github.com/EnergyIce/voxy) (Voxy itself only targets newer Minecraft versions; this backport is the build Distant Trains is made to work with) or [Distant Horizons](https://modrinth.com/mod/distanthorizons) 3.3 or newer.
+For trains beyond the render distance, one LOD mod: [Voxy Rework](https://github.com/EnergyIce/voxy-rework) (Voxy itself only targets newer Minecraft versions; this rework has a Forge 1.20.1 build and is the one Distant Trains is made to work with) or [Distant Horizons](https://modrinth.com/mod/distanthorizons) 3.3 or newer.
 
 ## Installation
 
@@ -69,12 +69,13 @@ The folder cleans itself up: when you leave a world, carriages of trains that ha
 
 ## Known limitations
 
-- Shaderpacks (Oculus) are untested.
+- Shaderpacks (Oculus) are untested. With one, or with Fabulous graphics, far away trains in shallow tunnels can show through the ground.
+- From about 5000 blocks on, the LOD terrain itself gets coarse: without zooming in, trains a few blocks below the surface can show through there.
 - Parts drawn by block entity renderers (bogeys, sliding doors) are frozen in place in the detailed models.
 - Armourer's Workshop skins only show on the real carriages up close, not in any detail level: AW draws them through its own render pipeline, which can't be recorded. Its invisible skin blocks (often used as hitboxes for floating text and logos) are left out of the detail levels.
-- The Voxy integration is made for the [1.20.1 Forge backport](https://github.com/EnergyIce/voxy). If it doesn't recognise a Voxy build, it logs one warning and turns itself off; trains then only show within the game's render distance.
+- The Voxy integration is made for [Voxy Rework](https://github.com/EnergyIce/voxy-rework). If it doesn't recognise a Voxy build, it logs one warning and turns itself off; trains then only show within the game's render distance.
 - A train follows the LOD terrain in steps of 64 blocks, so it can stick out a little past the edge of explored land.
-- With Distant Horizons, the detailed carriage models fade with a plain linear version of its fog; boxes and dots follow its fog curve exactly. DH's height fog (off by default) isn't followed.
+- Detailed carriage models fade between the same distances as the LOD mod's fog, but along the game's own curve; boxes and dots follow the LOD mod's curve. Distant Horizons' height fog (off by default) isn't followed.
 - The Distant Horizons integration logs one warning and turns itself off if its API changes in a way it doesn't know.
 
 ## Building

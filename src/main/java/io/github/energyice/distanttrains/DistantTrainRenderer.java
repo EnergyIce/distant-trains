@@ -273,10 +273,9 @@ public final class DistantTrainRenderer {
         double maxDistance = mc.gameRenderer.getDepthFar() * 0.99;
         var dimension = mc.level.dimension();
         //Trains show where terrain does and fade into its fog: the LOD mod's, or without one the game's own. Voxy
-        // first: it merges its terrain into the game's depth buffer. Distant Horizons doesn't, its depth is written
-        // in below.
+        // first.
         Lod lod = VoxyCompat.view();
-        boolean dhTerrain = lod == null && DISTANT_HORIZONS && (lod = DistantHorizonsCompat.view()) != null;
+        if (lod == null && DISTANT_HORIZONS) lod = DistantHorizonsCompat.view();
         boolean gameTerrain = lod == null;
         if (gameTerrain) lod = gameTerrain(mc);
         fog = gameTerrain || lodFog ? lod.fog() : null;
@@ -289,6 +288,7 @@ public final class DistantTrainRenderer {
         hullBuffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         dotBuffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         modelDraws.clear();
+        double nearestDrawn = Double.MAX_VALUE;
         for (var train : snapshots.peekLast().trains().entrySet()) {
             UUID id = train.getKey();
             CarriageCache.trainSeen(id);
@@ -344,6 +344,11 @@ public final class DistantTrainRenderer {
                     double camAxis = k % 3 == 0 ? cam.x : k % 3 == 1 ? cam.y : cam.z;
                     anchors[k] = spline(points, count, index, still) - camAxis;
                 }
+                //LOD terrain is made of blocks about this big, and its surface rounded up to them: without going up
+                // along, trains would sink into it
+                double lift = Math.sqrt(Mth.lengthSquared(anchors[i * 6], anchors[i * 6 + 1], anchors[i * 6 + 2])) * pixelSize * lod.blockPixels();
+                anchors[i * 6 + 1] += lift;
+                anchors[i * 6 + 4] += lift;
             }
 
             //The carriage the train drives towards gets a white end
@@ -365,12 +370,11 @@ public final class DistantTrainRenderer {
                 double shrink = distance > maxDistance / 2 ? maxDistance / 2 / distance : 1;
                 if (!culling.testSphere((float) (cx * shrink), (float) ((cy + boxHeight / 2) * shrink), (float) (cz * shrink),
                         (float) (radius * shrink))) continue;
+                nearestDrawn = Math.min(nearestDrawn, distance - radius);
                 if (anchorDistance < 1e-3) {
                     dot(pose, left, up, cx, cy + boxHeight / 2, cz, pixel, maxDistance, tint(colour, 1, fogAmount));
                     continue;
                 }
-                double pull = depthPull(distance);
-
                 fx /= anchorDistance;
                 fy /= anchorDistance;
                 fz /= anchorDistance;
@@ -400,11 +404,11 @@ public final class DistantTrainRenderer {
                     if (level == L0 && (fullDetail == null || fullDetail.isEmpty())) level = L1;
                     if (level == L0 || shell != null) {
                         switch (level) {
-                            case L0 -> modelDraws.add(new ModelDraw(fullDetail, modelView(pose, model, cx, cy, cz, frame, pull)));
-                            case L1 -> modelDraws.add(new ModelDraw(shell.l1(), frameView(pose, cx, cy, cz, frame, pull)));
-                            case L2 -> modelDraws.add(new ModelDraw(shell.l2(), frameView(pose, cx, cy, cz, frame, pull)));
+                            case L0 -> modelDraws.add(new ModelDraw(fullDetail, modelView(pose, model, cx, cy, cz, frame)));
+                            case L1 -> modelDraws.add(new ModelDraw(shell.l1(), frameView(pose, cx, cy, cz, frame)));
+                            case L2 -> modelDraws.add(new ModelDraw(shell.l2(), frameView(pose, cx, cy, cz, frame)));
                             case L3 -> {
-                                boundsCorners(corners, cx, cy, cz, frame, shell.bounds(), pixel * boxMinPixels, pull);
+                                boundsCorners(corners, cx, cy, cz, frame, shell.bounds(), pixel * boxMinPixels);
                                 for (int f = 0; f < FACES.length; f++) {
                                     quad(buffer, pose, corners, FACES[f], false, tint(shell.faceColours()[f], 1, fogAmount));
                                 }
@@ -429,7 +433,7 @@ public final class DistantTrainRenderer {
                 if (Double.isNaN(back)) back = front;
 
                 int headFace = i != head ? -1 : next.backwards() ? BACK_FACE : FRONT_FACE;
-                boxCorners(corners, anchors, a, frame, front, back, 0, pull);
+                boxCorners(corners, anchors, a, frame, front, back, 0);
                 for (int f = 0; f < FACES.length; f++) {
                     int faceColour = f == TOP_FACE || f == headFace ? WHITE : colour;
                     quad(buffer, pose, corners, FACES[f], false, tint(faceColour, SHADES[f], fogAmount));
@@ -437,7 +441,7 @@ public final class DistantTrainRenderer {
                 //Outline: a slightly bigger box seen from inside (reversed faces), so only its rim around the
                 // carriage stays visible. Grown with the distance to stay the same width on screen.
                 if (outlinePixels > 0) {
-                    boxCorners(corners, anchors, a, frame, front, back, pixel * outlinePixels, pull);
+                    boxCorners(corners, anchors, a, frame, front, back, pixel * outlinePixels);
                     int outlineColour = tint(outline, 1, fogAmount);
                     for (int[] face : FACES) {
                         quad(hullBuffer, pose, corners, face, true, outlineColour);
@@ -446,18 +450,22 @@ public final class DistantTrainRenderer {
             }
         }
 
-        //Distant Horizons keeps its terrain's depth to itself: copied in before trains are drawn, when there are any
-        if (dhTerrain && (!modelDraws.isEmpty() || !buffer.isCurrentBatchEmpty() || !hullBuffer.isCurrentBatchEmpty()
-                || !dotBuffer.isCurrentBatchEmpty())) {
-            profiler.popPush("lodDepth");
-            DistantHorizonsCompat.writeDepth(event.getProjectionMatrix(), pose);
+        if (modelDraws.isEmpty() && buffer.isCurrentBatchEmpty() && hullBuffer.isCurrentBatchEmpty() && dotBuffer.isCurrentBatchEmpty()) {
+            buffer.endOrDiscardIfEmpty();
+            hullBuffer.endOrDiscardIfEmpty();
+            dotBuffer.endOrDiscardIfEmpty();
+            profiler.pop();
+            return;
         }
+        profiler.popPush("depth");
+        Matrix4f projection = TrainDepth.begin(mc, event.getProjectionMatrix(), pose, lod, nearestDrawn, depthBias);
         profiler.popPush("models");
-        if (!modelDraws.isEmpty()) drawModels(modelDraws, event.getProjectionMatrix());
+        if (!modelDraws.isEmpty()) drawModels(modelDraws, projection);
         modelDraws.clear();
 
         profiler.popPush("boxes");
-
+        RenderSystem.backupProjectionMatrix();
+        RenderSystem.setProjectionMatrix(projection, RenderSystem.getVertexSorting());
         RenderSystem.setShader(GameRenderer::getPositionColorShader);
         RenderSystem.enableDepthTest();
         RenderSystem.enableCull();
@@ -482,13 +490,15 @@ public final class DistantTrainRenderer {
             RenderSystem.enableCull();
             RenderSystem.depthMask(true);
         }
+        RenderSystem.restoreProjectionMatrix();
+        TrainDepth.end(mc);
         profiler.pop();
     }
 
-    //The 8 corners of a carriage box (bit 0 front, bit 1 right, bit 2 top), grown by `grow` on every side and
-    // scaled towards the camera by `pull` (see depthPull). frame: forward, right, up unit vectors.
+    //The 8 corners of a carriage box (bit 0 front, bit 1 right, bit 2 top), grown by `grow` on every
+    // side. frame: forward, right, up unit vectors.
     private static void boxCorners(float[] corners, double[] anchors, int a, double[] frame, double front, double back,
-                                   double grow, double pull) {
+                                   double grow) {
         for (int c = 0; c < 8; c++) {
             boolean isFront = (c & 1) != 0;
             int end = isFront ? a : a + 3;
@@ -496,7 +506,7 @@ public final class DistantTrainRenderer {
             double across = (c & 2) != 0 ? boxWidth / 2 + grow : -boxWidth / 2 - grow;
             double height = (c & 4) != 0 ? boxHeight + grow : -grow;
             for (int k = 0; k < 3; k++) {
-                corners[c * 3 + k] = (float) ((anchors[end + k] + frame[k] * along + frame[3 + k] * across + frame[6 + k] * height) * pull);
+                corners[c * 3 + k] = (float) ((anchors[end + k] + frame[k] * along + frame[3 + k] * across + frame[6 + k] * height));
             }
         }
     }
@@ -517,7 +527,7 @@ public final class DistantTrainRenderer {
     // and up ranges from the carriage origin (CarriageShell.Data). Width and height grow to at least minSize, so a
     // distant carriage stays a solid line instead of flickering sub-pixel slivers.
     private static void boundsCorners(float[] corners, double ox, double oy, double oz, double[] frame, float[] bounds,
-                                      double minSize, double pull) {
+                                      double minSize) {
         double across0 = bounds[2], across1 = bounds[3], up0 = bounds[4], up1 = bounds[5];
         double grow = Math.max(0, minSize - (across1 - across0)) / 2;
         across0 -= grow;
@@ -529,30 +539,30 @@ public final class DistantTrainRenderer {
             double along = (c & 1) != 0 ? bounds[1] : bounds[0];
             double across = (c & 2) != 0 ? across1 : across0;
             double height = (c & 4) != 0 ? up1 : up0;
-            corners[c * 3] = (float) ((ox + frame[0] * along + frame[3] * across + frame[6] * height) * pull);
-            corners[c * 3 + 1] = (float) ((oy + frame[1] * along + frame[4] * across + frame[7] * height) * pull);
-            corners[c * 3 + 2] = (float) ((oz + frame[2] * along + frame[5] * across + frame[8] * height) * pull);
+            corners[c * 3] = (float) ((ox + frame[0] * along + frame[3] * across + frame[6] * height));
+            corners[c * 3 + 1] = (float) ((oy + frame[1] * along + frame[4] * across + frame[7] * height));
+            corners[c * 3 + 2] = (float) ((oz + frame[2] * along + frame[5] * across + frame[8] * height));
         }
     }
 
     private record ModelDraw(Map<RenderType, VertexBuffer> buffers, Matrix4f modelView) {}
 
     //Model view matrix for things in carriage frame coordinates (along its forward, right, up from the middle of its
-    // anchors) -> camera relative world, scaled towards the camera by pull (see depthPull)
-    private static Matrix4f frameView(Matrix4f pose, double ox, double oy, double oz, double[] frame, double pull) {
+    // anchors) -> camera relative world
+    private static Matrix4f frameView(Matrix4f pose, double ox, double oy, double oz, double[] frame) {
         var toWorld = new Matrix4f((float) frame[0], (float) frame[1], (float) frame[2], 0, (float) frame[3], (float) frame[4],
                 (float) frame[5], 0, (float) frame[6], (float) frame[7], (float) frame[8], 0, (float) ox, (float) oy, (float) oz, 1);
-        return new Matrix4f(pose).scale((float) pull).mul(toWorld);
+        return new Matrix4f(pose).mul(toWorld);
     }
 
     //Model view matrix for a carriage's full detail model: contraption coordinates -> carriage frame -> world
     private static Matrix4f modelView(Matrix4f pose, CarriageCache.Model model, double ox, double oy, double oz,
-                                      double[] frame, double pull) {
+                                      double[] frame) {
         var f = model.forward.getNormal();
         //Contraption -> frame: along = forward . p, across = (forward x up) . p, height = p.y, all from the origin
         var toFrame = new Matrix4f(f.getX(), -f.getZ(), 0, 0, 0, 0, 1, 0, f.getZ(), f.getX(), 0, 0, 0, 0, 0, 1)
                 .translate((float) -model.origin.x, (float) -model.origin.y, (float) -model.origin.z);
-        return frameView(pose, ox, oy, oz, frame, pull).mul(toFrame);
+        return frameView(pose, ox, oy, oz, frame).mul(toFrame);
     }
 
     //Carriage models with the game's own chunk layers and shaders, so they look like terrain. Fog: the shaders
@@ -702,14 +712,15 @@ public final class DistantTrainRenderer {
     }
 
     //The terrain drawn this frame: it ends at range (blocks), fog null for none. lodTerrain: where the LOD mod has any
-    // within that range, null without one.
-    record Lod(double range, Fog fog, LodTerrain.Source lodTerrain) {}
+    // within that range, null without one. depth: its terrain's depth, null if it can't be had. copyDepth: the game's
+    // depth buffer doesn't have it. blockPixels: size of its terrain's blocks on screen.
+    record Lod(double range, Fog fog, LodTerrain.Source lodTerrain, TrainDepth.Source depth, boolean copyDepth, double blockPixels) {}
 
     //Without an LOD mod, or while it draws nothing: the game's render distance and fog
     private static Lod gameTerrain(Minecraft mc) {
         float start = RenderSystem.getShaderFogStart(), end = RenderSystem.getShaderFogEnd();
         Fog fog = end - start > 1 ? VoxyCompat.fog(start, end, RenderSystem.getShaderFogColor().clone(), 1, 0) : null;
-        return new Lod(mc.options.getEffectiveRenderDistance() * 16, fog, null);
+        return new Lod(mc.options.getEffectiveRenderDistance() * 16, fog, null, null, false, 0);
     }
 
     //Works out which of a train's carriages are on terrain that shows (shown), false if none are
@@ -785,16 +796,7 @@ public final class DistantTrainRenderer {
         if (!showDots) return;
         double distance = Math.sqrt(x * x + y * y + z * z);
         double scale = distance > maxDistance ? maxDistance / distance : 1;
-        scale *= depthPull(distance * scale);
         square(pose, left, up, x * scale, y * scale, z * scale, pixel * dotPixels * scale, colour);
-    }
-
-    //Scale towards the camera that moves something at this distance depthBias depth buffer steps closer.
-    // Its spot and size on screen stay the same. A 24 bit depth buffer with near plane n tells apart surfaces
-    // about distance² / (n * 2^24) blocks apart: 0.2 blocks at 300, 30 at 5000. A carriage standing on LOD terrain
-    // is closer to it than that far away and would flicker in and out of the ground.
-    private static double depthPull(double distance) {
-        return Math.max(0.5, 1 - depthBias * distance / (GameRenderer.PROJECTION_Z_NEAR * (1 << 24)));
     }
 
     //Camera facing square centred on a camera relative point
@@ -805,6 +807,12 @@ public final class DistantTrainRenderer {
         float ux = up.x() * h, uy = up.y() * h, uz = up.z() * h;
         float[] corners = {px + lx + ux, py + ly + uy, pz + lz + uz, px + lx - ux, py + ly - uy, pz + lz - uz,
                 px - lx - ux, py - ly - uy, pz - lz - uz, px - lx + ux, py - ly + uy, pz - lz + uz};
+        //Laid flat along the view rays, which changes nothing on screen: standing up, a big dot of a train in a tunnel
+        // would stick out of the ground. Up to a tenth of the distance, seen from the side it can't lie flat.
+        for (int c = 0; c < corners.length; c += 3) {
+            float flat = corners[c + 1] == 0 ? 1 : Mth.clamp(py / corners[c + 1], 0.9f, 1.1f);
+            for (int k = c; k < c + 3; k++) corners[k] *= flat;
+        }
         quad(dotBuffer, pose, corners, SQUARE, false, colour);
     }
 }

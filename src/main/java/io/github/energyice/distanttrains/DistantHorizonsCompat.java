@@ -1,13 +1,7 @@
 package io.github.energyice.distanttrains;
 
-import com.mojang.blaze3d.systems.RenderSystem;
-import com.mojang.blaze3d.vertex.BufferBuilder;
-import com.mojang.blaze3d.vertex.BufferUploader;
-import com.mojang.blaze3d.vertex.DefaultVertexFormat;
-import com.mojang.blaze3d.vertex.VertexFormat;
 import com.mojang.logging.LogUtils;
 import com.seibel.distanthorizons.api.DhApi;
-import com.seibel.distanthorizons.api.enums.config.EDhApiDepthDirection;
 import com.seibel.distanthorizons.api.enums.config.EDhApiDepthRange;
 import com.seibel.distanthorizons.api.enums.rendering.EDhApiHeightFogMixMode;
 import com.seibel.distanthorizons.api.methods.events.DhApiEventRegister;
@@ -19,29 +13,21 @@ import com.seibel.distanthorizons.api.methods.events.sharedParameterObjects.DhAp
 import com.seibel.distanthorizons.api.interfaces.world.IDhApiLevelWrapper;
 import com.seibel.distanthorizons.api.objects.math.DhApiMat4f;
 import net.minecraft.client.Minecraft;
-import net.minecraft.client.renderer.ShaderInstance;
-import net.minecraft.resources.ResourceLocation;
-import net.minecraftforge.client.event.RegisterShadersEvent;
 import net.minecraftforge.common.MinecraftForge;
 import net.minecraftforge.event.TickEvent;
-import net.minecraftforge.eventbus.api.IEventBus;
+import org.joml.Matrix4d;
 import org.joml.Matrix4f;
 import org.slf4j.Logger;
 
-import java.io.IOException;
 import java.util.concurrent.Callable;
 
 //Optional Distant Horizons support through its public API. Only touched once DistantTrains has seen DH installed,
 // its classes don't exist otherwise.
 // DH draws its LOD terrain into a framebuffer of its own and only copies the colour over, so the game's depth buffer
-// knows nothing of it and distant trains would show through LOD hills. Its depth is copied in before the trains are
-// drawn (lod_depth shader). Its fog and range are read from the same frame's render events.
+// knows nothing of it and distant trains would show through LOD hills. Its depth is handed to TrainDepth. Its fog and range are read from the same frame's render events.
 final class DistantHorizonsCompat {
     private static final Logger LOGGER = LogUtils.getLogger();
     private static boolean available = true;
-    private static ShaderInstance depthShader;
-    //Its own: the trains' builder is still being filled when this draws
-    private static final BufferBuilder quad = new BufferBuilder(64);
     //This frame's, from DH's render events, cleared at the start of every frame: null when DH drew nothing
     private static Matrix4f inverseDhViewProjection;
     private static DhApiFogRenderParam fog;
@@ -49,16 +35,7 @@ final class DistantHorizonsCompat {
 
     private DistantHorizonsCompat() {}
 
-    static void register(IEventBus modBus) {
-        modBus.addListener((RegisterShadersEvent event) -> {
-            try {
-                event.registerShader(new ShaderInstance(event.getResourceProvider(),
-                        new ResourceLocation(DistantTrains.MOD_ID, "lod_depth"), DefaultVertexFormat.POSITION),
-                        shader -> depthShader = shader);
-            } catch (IOException e) {
-                LOGGER.warn("Distant Horizons: LOD depth shader failed to load, trains show through LOD terrain", e);
-            }
-        });
+    static void register() {
         MinecraftForge.EVENT_BUS.addListener((TickEvent.RenderTickEvent event) -> {
             if (event.phase != TickEvent.Phase.START) return;
             inverseDhViewProjection = null;
@@ -100,7 +77,7 @@ final class DistantHorizonsCompat {
             if (configs == null || !configs.graphics().renderingEnabled().getValue()) return null;
             double range = configs.graphics().chunkRenderDistance().getValue() * 16.0;
             return new DistantTrainRenderer.Lod(range, fog == null ? null : fog(fog, range),
-                    new Terrain(Minecraft.getInstance().level, level));
+                    new Terrain(Minecraft.getInstance().level, level), depth(), true, 1);
         } catch (RuntimeException | LinkageError e) {
             disable(e);
             return null;
@@ -149,39 +126,14 @@ final class DistantHorizonsCompat {
         });
     }
 
-    //Writes DH's terrain depth this frame into the game's depth buffer, where it's nearer than what is there.
-    // projection, pose: the game's, as the trains are drawn with.
-    static void writeDepth(Matrix4f projection, Matrix4f pose) {
-        if (!available || depthShader == null || inverseDhViewProjection == null) return;
-        try {
-            var proxy = DhApi.Delayed.renderProxy;
-            if (proxy == null) return;
-            var texture = proxy.getDhDepthTextureGlId();
-            if (!texture.success || texture.payload == null || texture.payload <= 0) return;
-            //DH's normalized device coordinates -> camera relative world -> the game's clip space
-            depthShader.safeGetUniform("DepthTransform").set(new Matrix4f(projection).mul(pose).mul(inverseDhViewProjection));
-            depthShader.safeGetUniform("ReverseZ").set(proxy.getDepthDirection() == EDhApiDepthDirection.REVERSE_Z ? 1 : 0);
-            depthShader.safeGetUniform("ZeroToOne").set(proxy.getDepthRange() == EDhApiDepthRange.ZERO_TO_POS_ONE ? 1 : 0);
-
-            RenderSystem.setShader(() -> depthShader);
-            RenderSystem.setShaderTexture(0, texture.payload);
-            RenderSystem.colorMask(false, false, false, false);
-            RenderSystem.depthMask(true);
-            RenderSystem.enableDepthTest();
-            RenderSystem.depthFunc(515); //GL_LEQUAL, the game's default
-            RenderSystem.disableCull();
-            quad.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION);
-            quad.vertex(-1, -1, 0).endVertex();
-            quad.vertex(1, -1, 0).endVertex();
-            quad.vertex(1, 1, 0).endVertex();
-            quad.vertex(-1, 1, 0).endVertex();
-            BufferUploader.drawWithShader(quad.end());
-            RenderSystem.enableCull();
-            RenderSystem.colorMask(true, true, true, true);
-        } catch (RuntimeException | LinkageError e) {
-            RenderSystem.colorMask(true, true, true, true);
-            disable(e);
-        }
+    //DH's terrain depth this frame, null when it can't be had
+    private static TrainDepth.Source depth() {
+        var proxy = DhApi.Delayed.renderProxy;
+        if (proxy == null || inverseDhViewProjection == null) return null;
+        var texture = proxy.getDhDepthTextureGlId();
+        if (!texture.success || texture.payload == null || texture.payload <= 0) return null;
+        return new TrainDepth.Source(texture.payload, new Matrix4d(inverseDhViewProjection),
+                proxy.getDepthRange() == EDhApiDepthRange.ZERO_TO_POS_ONE);
     }
 
     //DH's matrices are row major (m<row><column>), JOML's constructor takes columns
