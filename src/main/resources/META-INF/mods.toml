@@ -8,6 +8,7 @@ modId = "distanttrains"
 version = "${file.jarVersion}"
 displayName = "Distant Trains"
 authors = "EnergyIce"
+logoFile = "icon.png"
 # Works on any server running Create; on the server it is optional (only /distanttrains bake)
 displayTest = "IGNORE_ALL_VERSION"
 description = '''
