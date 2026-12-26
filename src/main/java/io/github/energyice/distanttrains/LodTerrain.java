@@ -44,7 +44,7 @@ final class LodTerrain {
     private final AtomicInteger lookups = new AtomicInteger();
     //One per world: a lookup Distant Horizons never answers because its world closed doesn't hold up the next world's
     private final ExecutorService lookupThread = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "Distant Trains LOD terrain lookup");
+        Thread thread = new Thread(runnable, "Create: Distant Trains LOD terrain lookup");
         thread.setDaemon(true);
         thread.setPriority(Thread.MIN_PRIORITY);
         return thread;

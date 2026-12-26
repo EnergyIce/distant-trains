@@ -69,7 +69,7 @@ public final class BakeServer {
         ServerPlayer player = context.getSource().getPlayerOrException();
         //Plain text: without the mod, the client has no translations for it either
         if (!DistantTrainsNetwork.present(player)) {
-            context.getSource().sendFailure(Component.literal("Distant Trains needs to be installed on your client for this."));
+            context.getSource().sendFailure(Component.literal("Create: Distant Trains needs to be installed on your client for this."));
             return 0;
         }
         if (jobs.containsKey(player.getUUID())) {

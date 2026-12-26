@@ -53,6 +53,42 @@ public final class DistantTrainsConfig {
         }
     }
 
+    //A preset stands in for the detail settings below it, CUSTOM leaves them to the player
+    public enum Preset {
+        CUSTOM(0, 0, 0, 0), PERFORMANCE(8, 3, 1.5f, 4), BALANCED(3, 1, 0.5f, 10), QUALITY(1.5f, 0.5f, 0.25f, 20);
+
+        final float fullDetail, shell, outline;
+        final int bakesPerSecond;
+
+        Preset(float fullDetail, float shell, float outline, int bakesPerSecond) {
+            this.fullDetail = fullDetail;
+            this.shell = shell;
+            this.outline = outline;
+            this.bakesPerSecond = bakesPerSecond;
+        }
+    }
+
+    private static Preset applied;
+
+    //Called every tick: a newly picked preset writes its values into the settings, and changing one of those
+    // afterwards makes it CUSTOM
+    static void syncPreset() {
+        Preset preset = client.preset.get();
+        boolean picked = applied != null && preset != applied;
+        applied = preset;
+        if (preset == Preset.CUSTOM) return;
+        if (picked) {
+            client.fullDetail.set((double) preset.fullDetail);
+            client.shell.set((double) preset.shell);
+            client.outline.set((double) preset.outline);
+            client.bakesPerSecond.set(preset.bakesPerSecond);
+        } else if (client.fullDetail.getF() != preset.fullDetail || client.shell.getF() != preset.shell
+                || client.outline.getF() != preset.outline || client.bakesPerSecond.get() != preset.bakesPerSecond) {
+            client.preset.set(Preset.CUSTOM);
+            applied = Preset.CUSTOM;
+        }
+    }
+
     //Per world (serverconfig/distanttrains-server.toml), only matters where the mod is on the server
     public static final class Server extends ConfigBase {
         public final ConfigGroup bake = group(0, "bakeCommand",
@@ -72,6 +108,13 @@ public final class DistantTrainsConfig {
         public final ConfigGroup rendering = group(0, "rendering", "Distant trains");
         public final ConfigBool enabled = b(true, "enabled",
                 "Draw Create trains beyond the render distance.");
+        public final ConfigEnum<Preset> preset = e(Preset.CUSTOM, "performancePreset",
+                "PERFORMANCE, BALANCED or QUALITY set the three detail level distances and bakesPerSecond below.",
+                "Changing one of those afterwards switches back to CUSTOM.");
+        public final ConfigBool tracks = !DistantTrains.IS_DEV_BUILD ? null : b(true, "tracks",
+                "Draw Create's train tracks beyond the render distance, on the LOD mod's terrain.");
+        public final ConfigFloat trackDetail = !DistantTrains.IS_DEV_BUILD ? null : f(4, 0.05f, 64, "trackFullDetailPixels",
+                "Tracks with Create's own models while a block covers at least this many pixels, simple lines below that.");
 
         public final ConfigGroup levels = group(1, "detailLevels",
                 "Detail levels of carriages you have seen up close before,",
@@ -135,7 +178,7 @@ public final class DistantTrainsConfig {
                 "so the folder doesn't keep trains that were taken apart. Checked when leaving a world. 0 keeps them forever.");
 
         public final ConfigGroup server = group(1, "server",
-                "Helping a server that runs BlueMap Create Track Overlay.");
+                "Helping a server that runs Create: Bluemap 3D Trackoverlay.");
         public final ConfigBool bakeForServer = b(true, "bakeModelsForServer",
                 "Bake carriages the server asks for and send them back, so its BlueMap shows trains with their real blocks.",
                 "The server sends the blocks, nobody has to be near the trains. Each one costs about as much as a model above.");

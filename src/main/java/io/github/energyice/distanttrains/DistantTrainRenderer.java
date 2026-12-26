@@ -70,6 +70,7 @@ public final class DistantTrainRenderer {
     private static final double COUPLING_GAP = 1;
     //Sanity limit, carriages with an odd spacing to their neighbour shouldn't turn into huge boxes
     private static final double MAX_OVERHANG = 16;
+    private static final double VIEW_MARGIN = 96;
     //Detail levels of carriages seen up close before, limits in the config (levelLimits); below L3 a dot
     private static final int L0 = 0, L1 = 1, L2 = 2, L3 = 3, DOT = 4;
     //Carriages are looked up while one this long would still be more than a dot
@@ -88,6 +89,8 @@ public final class DistantTrainRenderer {
     private static final BufferBuilder dotBuffer = new BufferBuilder(256);
     //This frame's fog, null for none
     private static Fog fog;
+    //The sky's brightness this frame, as the light map has it: 1 by day
+    private static float daylight = 1;
     //Reused every frame instead of allocated per train and carriage. Render thread only.
     private static final Set<CarriageKey> loaded = new HashSet<>();
     private static final List<TrainState> states = new ArrayList<>();
@@ -150,7 +153,10 @@ public final class DistantTrainRenderer {
 
     @SubscribeEvent
     public static void onClientTick(TickEvent.ClientTickEvent event) {
-        if (event.phase != TickEvent.Phase.END || Minecraft.getInstance().level == null) return;
+        if (event.phase != TickEvent.Phase.END) return;
+        //Also in the main menu, its Config button changes settings too
+        DistantTrainsConfig.syncPreset();
+        if (Minecraft.getInstance().level == null) return;
         if (!DistantTrainsConfig.client().enabled.get()) return;
         //Sends a request every 5th call, the server keeps sending while requests keep coming
         TrainMapSyncClient.requestData();
@@ -163,6 +169,7 @@ public final class DistantTrainRenderer {
         levels.clear();
         onTerrain.clear();
         LodTerrain.clear();
+        if (DistantTrains.IS_DEV_BUILD) DistantTracks.clear();
         CarriageCache.clear();
     }
 
@@ -234,6 +241,7 @@ public final class DistantTrainRenderer {
         var profiler = mc.getProfiler();
         profiler.push("distanttrains");
         try {
+            daylight = mc.level.getSkyDarken(event.getPartialTick()) * 0.95f + 0.05f;
             render(event, mc);
         } finally {
             profiler.pop();
@@ -247,7 +255,7 @@ public final class DistantTrainRenderer {
         double now = Util.getNanos() / 1e9;
         CarriageCache.startFrame(Double.isNaN(lastFrame) ? 0 : now - lastFrame);
         lastFrame = now;
-        if (snapshots.isEmpty()) return;
+        if (snapshots.isEmpty() && !DistantTrains.IS_DEV_BUILD) return;
 
         //Real carriages show up within Create's tracking range, unless the client sees fewer chunks than that
         double entityRange = Math.min(CARRIAGE_TRACKING_RANGE, mc.options.getEffectiveRenderDistance() * 16);
@@ -282,20 +290,26 @@ public final class DistantTrainRenderer {
         //What's on screen: carriages elsewhere are neither drawn nor baked (zooming in turned all of them detailed)
         var culling = new FrustumIntersection(new Matrix4f(event.getProjectionMatrix()).mul(pose));
 
-        profiler.push("trains");
+        profiler.push("tracks");
+        modelDraws.clear();
+        double nearestDrawn = DistantTrains.IS_DEV_BUILD
+                ? DistantTracks.collect(mc, pose, cam, culling, lod, fog, pixelSize, modelDraws) : Double.POSITIVE_INFINITY;
+
+        profiler.popPush("trains");
         BufferBuilder buffer = Tesselator.getInstance().getBuilder();
         buffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         hullBuffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         dotBuffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
-        modelDraws.clear();
-        double nearestDrawn = Double.MAX_VALUE;
-        for (var train : snapshots.peekLast().trains().entrySet()) {
+        var trains = snapshots.isEmpty() ? Map.<UUID, TrainState>of() : snapshots.peekLast().trains();
+        for (var train : trains.entrySet()) {
             UUID id = train.getKey();
             CarriageCache.trainSeen(id);
             TrainState next = train.getValue();
             double nearest = nearestCarriage(next, cam, dimension);
             //Most trains of a big network end here: in another dimension, or where no terrain shows
             if (nearest > lod.range()) continue;
+            //Most of the rest is behind the camera, leave before working out where exactly each carriage is
+            if (!nearView(culling, next, cam, dimension, maxDistance, pixelSize * (lod.blockPixels() + dotPixels))) continue;
             int carriages = Math.min(next.positions().length / 6, next.dimensions().size());
             if (!findShown(mc, lod, id, next, carriages)) continue;
             //Far away the train is drawn renderDelay intervals in the past, smooth even when packets come late.
@@ -410,7 +424,7 @@ public final class DistantTrainRenderer {
                             case L3 -> {
                                 boundsCorners(corners, cx, cy, cz, frame, shell.bounds(), pixel * boxMinPixels);
                                 for (int f = 0; f < FACES.length; f++) {
-                                    quad(buffer, pose, corners, FACES[f], false, tint(shell.faceColours()[f], 1, fogAmount));
+                                    quad(buffer, pose, corners, FACES[f], false, faceColour(shell, f, fogAmount));
                                 }
                             }
                             default -> dot(pose, left, up, cx, cy + boxHeight / 2, cz, pixel, maxDistance, tint(colour, 1, fogAmount));
@@ -545,7 +559,7 @@ public final class DistantTrainRenderer {
         }
     }
 
-    private record ModelDraw(Map<RenderType, VertexBuffer> buffers, Matrix4f modelView) {}
+    record ModelDraw(Map<RenderType, VertexBuffer> buffers, Matrix4f modelView) {}
 
     //Model view matrix for things in carriage frame coordinates (along its forward, right, up from the middle of its
     // anchors) -> camera relative world
@@ -690,6 +704,24 @@ public final class DistantTrainRenderer {
 
     private static final double[] extended = new double[MAX_SNAPSHOTS + 3];
 
+    //Whether any carriage might be on screen, going by the newest positions with room for its size and for how far
+    // behind them it's drawn. grow: what lift and dot size add per block of distance.
+    private static boolean nearView(FrustumIntersection culling, TrainState train, Vec3 cam, ResourceKey<Level> dimension,
+                                    double maxDistance, double grow) {
+        float[] p = train.positions();
+        for (int i = 0; i < Math.min(p.length / 6, train.dimensions().size()); i++) {
+            if (!dimension.equals(train.dimensions().get(i))) continue;
+            int a = i * 6;
+            double x = (p[a] + p[a + 3]) / 2 - cam.x, y = (p[a + 1] + p[a + 4]) / 2 - cam.y, z = (p[a + 2] + p[a + 5]) / 2 - cam.z;
+            double distance = Math.sqrt(x * x + y * y + z * z);
+            //Past the far plane pulled in towards the camera, like when drawing
+            double shrink = distance > maxDistance / 2 ? maxDistance / 2 / distance : 1;
+            if (culling.testSphere((float) (x * shrink), (float) (y * shrink), (float) (z * shrink),
+                    (float) ((VIEW_MARGIN + distance * grow) * shrink))) return true;
+        }
+        return false;
+    }
+
     //Distance from the camera to the train's closest carriage in this dimension, infinite if none is here
     private static double nearestCarriage(TrainState train, Vec3 cam, ResourceKey<Level> dimension) {
         double nearest = Double.POSITIVE_INFINITY;
@@ -766,12 +798,25 @@ public final class DistantTrainRenderer {
         }
     }
 
-    //colour darkened by shade, then mixed into the fog by fogAmount
+    //A measured box's face: as dark as the day, what glows on it keeps its brightness
+    private static int faceColour(CarriageCache.Shell shell, int face, float fogAmount) {
+        int rgb = tint(shell.faceColours()[face], 1, fogAmount);
+        if (shell.glowColours() == null) return rgb;
+        int glow = shell.glowColours()[face], result = 0;
+        for (int shift = 0; shift <= 16; shift += 8) {
+            float lit = ((glow >> shift) & 255) * (1 - fogAmount);
+            result |= Math.max((rgb >> shift) & 255, Math.round(lit)) << shift;
+        }
+        return result;
+    }
+
+    //colour darkened by shade and by the time of day, then mixed into the fog by fogAmount. These are drawn without
+    // the game's light map, without this they glow at night.
     private static int tint(int colour, float shade, float fogAmount) {
         int rgb = 0;
         for (int channel = 0; channel < 3; channel++) {
             int shift = 16 - channel * 8;
-            float value = ((colour >> shift) & 255) * shade;
+            float value = ((colour >> shift) & 255) * shade * daylight;
             if (fogAmount > 0) value = Mth.lerp(fogAmount, value, fog.colour()[channel] * 255);
             rgb |= Mth.clamp(Math.round(value), 0, 255) << shift;
         }

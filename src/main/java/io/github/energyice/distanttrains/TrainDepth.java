@@ -39,7 +39,9 @@ final class TrainDepth {
     private static ShaderInstance shader;
     private static final BufferBuilder quad = new BufferBuilder(64);
     private static int framebuffer, texture, width, height;
-    private static final Method irisApi, irisShadersOn;
+    private static final Method irisApi, irisShadersOn, unlockDepth;
+    private static int packFramebuffer, packDepth, before, merged, after, packWidth, packHeight;
+    private static boolean underPack, reportedPack;
 
     static {
         Method api = null, shadersOn = null;
@@ -53,6 +55,14 @@ final class TrainDepth {
         }
         irisApi = api;
         irisShadersOn = shadersOn;
+        Method unlock = null;
+        try {
+            unlock = Class.forName("net.irisshaders.iris.gl.blending.DepthColorStorage", false, TrainDepth.class.getClassLoader())
+                    .getMethod("unlockDepthColor");
+        } catch (ReflectiveOperationException | LinkageError e) {
+            //Not installed, or a version without it: the game's depth has to do
+        }
+        unlockDepth = unlock;
     }
 
     private TrainDepth() {}
@@ -74,8 +84,15 @@ final class TrainDepth {
     // nearest: distance of the nearest train. bias: depth steps trains are drawn closer.
     static Matrix4f begin(Minecraft mc, Matrix4f projection, Matrix4f pose, DistantTrainRenderer.Lod lod, double nearest, double bias) {
         var main = mc.getMainRenderTarget();
+        underPack = false;
+        boolean pack = shaderPackOn();
+        if (pack && shader != null && unlockDepth != null && lod.depth() != null) {
+            beginUnderPack(main.getDepthTextureId(), main.width, main.height, lod.depth(), projection, pose);
+            active = false;
+            return closer(new Matrix4d(projection), bias);
+        }
         active = shader != null && (lod.lodTerrain() == null || lod.depth() != null) && !Minecraft.useShaderTransparency()
-                && !shaderPackOn() && GlStateManager._getInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING) == main.frameBufferId;
+                && !pack && GlStateManager._getInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING) == main.frameBufferId;
         if (!active) {
             //Someone else's framebuffer, or an LOD mod that doesn't hand out its depth: the game's has to do
             if (shader != null && lod.depth() != null && lod.copyDepth()) copy(lod.depth(), projection, pose);
@@ -98,7 +115,76 @@ final class TrainDepth {
     private static boolean active;
     private static Matrix4d toGame;
 
+    //Shader packs draw with the game's depth and read it afterwards, so trains can't have a depth of their own, and the
+    // LOD terrain isn't in it (packs keep it in the LOD mod's). It goes in while the trains are drawn, then comes out
+    // again. shortcut: the game's depth has steps of blocks far away, distant trains in shallow tunnels may show.
+    private static void beginUnderPack(int depth, int newWidth, int newHeight, Source lod, Matrix4f projection, Matrix4f pose) {
+        if (!reportedPack) {
+            reportedPack = true;
+            //Trains are only hidden if the pack's framebuffers use the same depth texture as the game's
+            int bound = GL30C.glGetFramebufferAttachmentParameteri(GL30C.GL_DRAW_FRAMEBUFFER, GL30C.GL_DEPTH_ATTACHMENT,
+                    GL30C.GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME);
+            LOGGER.info("Shader pack depth: game {}, bound framebuffer {}, LOD {}", depth, bound, lod.texture());
+        }
+        if (packFramebuffer == 0) packFramebuffer = GlStateManager.glGenFramebuffers();
+        underPack = true;
+        packDepth = depth;
+        packWidth = newWidth;
+        packHeight = newHeight;
+        inPackFramebuffer(() -> {
+            before = snapshot(before);
+            copy(lod, new Matrix4d(projection), pose);
+            merged = snapshot(merged);
+        });
+    }
+
+    private static void endUnderPack() {
+        inPackFramebuffer(() -> {
+            after = snapshot(after);
+            shader.setSampler("Sampler1", merged);
+            shader.setSampler("Sampler2", before);
+            shader.safeGetUniform("Restore").set(1);
+            //Without the depth test there are no depth writes, whatever the trains' draws left
+            RenderSystem.enableDepthTest();
+            RenderSystem.depthMask(true);
+            RenderSystem.depthFunc(GL30C.GL_ALWAYS);
+            RenderSystem.disableCull();
+            draw(after);
+            RenderSystem.enableCull();
+            RenderSystem.colorMask(true, true, true, true);
+            RenderSystem.depthFunc(GL30C.GL_LEQUAL);
+            shader.safeGetUniform("Restore").set(0);
+        });
+    }
+
+    //Runs on the game's depth, leaving the framebuffers bound as the pack had them
+    private static void inPackFramebuffer(Runnable task) {
+        int drawBound = GlStateManager._getInteger(GL30C.GL_DRAW_FRAMEBUFFER_BINDING);
+        int readBound = GlStateManager._getInteger(GL30C.GL_READ_FRAMEBUFFER_BINDING);
+        GlStateManager._glBindFramebuffer(GL30C.GL_FRAMEBUFFER, packFramebuffer);
+        GlStateManager._glFramebufferTexture2D(GL30C.GL_FRAMEBUFFER, GL30C.GL_DEPTH_ATTACHMENT, GL30C.GL_TEXTURE_2D, packDepth, 0);
+        task.run();
+        GlStateManager._glBindFramebuffer(GL30C.GL_DRAW_FRAMEBUFFER, drawBound);
+        GlStateManager._glBindFramebuffer(GL30C.GL_READ_FRAMEBUFFER, readBound);
+    }
+
+    //A copy of the bound framebuffer's depth, in the same format so it compares exactly. Sampling the depth while
+    // writing it isn't allowed.
+    private static int snapshot(int into) {
+        GlStateManager._bindTexture(packDepth);
+        int format = GL30C.glGetTexLevelParameteri(GL30C.GL_TEXTURE_2D, 0, GL30C.GL_TEXTURE_INTERNAL_FORMAT);
+        int copy = into == 0 ? GlStateManager._genTexture() : into;
+        GlStateManager._bindTexture(copy);
+        if (into == 0) {
+            GlStateManager._texParameter(GL30C.GL_TEXTURE_2D, GL30C.GL_TEXTURE_MIN_FILTER, GL30C.GL_NEAREST);
+            GlStateManager._texParameter(GL30C.GL_TEXTURE_2D, GL30C.GL_TEXTURE_MAG_FILTER, GL30C.GL_NEAREST);
+        }
+        GL30C.glCopyTexImage2D(GL30C.GL_TEXTURE_2D, 0, format, 0, 0, packWidth, packHeight, 0);
+        return copy;
+    }
+
     static void end(Minecraft mc) {
+        if (underPack) endUnderPack();
         if (!active) return;
         mc.getMainRenderTarget().bindWrite(false);
         copy(texture, false, toGame);
@@ -134,21 +220,37 @@ final class TrainDepth {
     private static void copy(int from, boolean zeroToOne, Matrix4d transform) {
         shader.safeGetUniform("DepthTransform").set(new Matrix4f(transform));
         shader.safeGetUniform("ZeroToOne").set(zeroToOne ? 1 : 0);
-        RenderSystem.setShader(() -> shader);
-        RenderSystem.setShaderTexture(0, from);
         RenderSystem.colorMask(false, false, false, false);
         RenderSystem.depthMask(true);
         RenderSystem.enableDepthTest();
         RenderSystem.depthFunc(GL30C.GL_LEQUAL);
         RenderSystem.disableCull();
+        draw(from);
+        RenderSystem.enableCull();
+        RenderSystem.colorMask(true, true, true, true);
+    }
+
+    //A full screen quad with the depth shader. Shader packs let shaders of other mods write neither colour nor depth,
+    // Iris and Oculus lock both when one is applied.
+    private static void draw(int from) {
+        shader.setSampler("Sampler0", from);
+        shader.apply();
+        if (unlockDepth != null) {
+            try {
+                unlockDepth.invoke(null);
+            } catch (ReflectiveOperationException e) {
+                LOGGER.warn("Depth can't be written under this shader mod", e);
+            }
+            //The unlock puts back the masks from before the lock, colour stays off for this draw
+            RenderSystem.colorMask(false, false, false, false);
+        }
         quad.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION);
         quad.vertex(-1, -1, 0).endVertex();
         quad.vertex(1, -1, 0).endVertex();
         quad.vertex(1, 1, 0).endVertex();
         quad.vertex(-1, 1, 0).endVertex();
-        BufferUploader.drawWithShader(quad.end());
-        RenderSystem.enableCull();
-        RenderSystem.colorMask(true, true, true, true);
+        BufferUploader.draw(quad.end());
+        shader.clear();
     }
 
     //Our depth together with the game's colour

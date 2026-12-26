@@ -73,6 +73,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BiConsumer;
+import java.util.function.ToIntFunction;
 
 //Create only sends a carriage's blocks while its entity is loaded. Each carriage seen once is stored on disk
 // (.minecraft/distanttrains/carriages/<train>-<index>.nbt) and baked into GPU buffers of its real block models, for
@@ -132,7 +133,7 @@ final class CarriageCache {
             if (buffers != null) return buffers;
             if (tesselation == null) {
                 if (source == null) source = stored(key);
-                if (!source.isDone() || !takeBake()) return null;
+                if (!source.isDone() || !canBake() || !Aw.ready(source.join()) || !takeBake()) return null;
                 Parsed parsed = parse(source.join());
                 source = null;
                 if (parsed == null) return buffers = Map.of();
@@ -172,25 +173,37 @@ final class CarriageCache {
     //l1, l2: buffers per render type in carriage frame coordinates (see DistantTrainRenderer.frameView). bounds and
     // faceColours: the L3 box, see CarriageShell.Data.
     record Shell(Map<RenderType, VertexBuffer> l1, Map<RenderType, VertexBuffer> l2, ResourceLocation texture,
-                 float[] bounds, int[] faceColours) {
-        private static final Shell EMPTY = new Shell(Map.of(), Map.of(), null, null, null);
+                 ResourceLocation glowTexture, float[] bounds, int[] faceColours, int[] glowColours) {
+        private static final Shell EMPTY = new Shell(Map.of(), Map.of(), null, null, null, null, null);
 
         private static Shell upload(CarriageShell.Data data) {
             shellBuilder.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR_LIGHTMAP);
             float[] l1 = data.l1();
             for (int q = 0; q < data.l1Colours().length; q++) {
                 int rgb = data.l1Colours()[q];
+                //The top byte: the light it glows with
+                int light = LightTexture.pack(rgb >>> 24, 15);
                 for (int n = q * 12; n < q * 12 + 12; n += 3) {
                     shellBuilder.vertex(l1[n], l1[n + 1], l1[n + 2]).color((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, 255)
-                            .uv2(DAYLIGHT).endVertex();
+                            .uv2(light).endVertex();
                 }
             }
             //Flat colours with fog and day light: the leash shader, without its texture and culling
             Map<RenderType, VertexBuffer> l1Buffers = upload(RenderType.leash(), shellBuilder);
 
+            Map<RenderType, VertexBuffer> l2Buffers = new LinkedHashMap<>();
+            ResourceLocation texture = picture(data, data.image(), DAYLIGHT, l2Buffers);
+            ResourceLocation glowTexture = data.glow() == null ? null
+                    : picture(data, data.glow(), LightTexture.pack(15, 15), l2Buffers);
+            return new Shell(l1Buffers, l2Buffers, texture, glowTexture, data.bounds(), data.faceColours(), data.glowColours());
+        }
+
+        //The outline with one of its pictures, in one light
+        private static ResourceLocation picture(CarriageShell.Data data, int[] pixels, int light,
+                                                Map<RenderType, VertexBuffer> output) {
             NativeImage image = new NativeImage(data.imageWidth(), data.imageHeight(), true);
             for (int y = 0; y < data.imageHeight(); y++) {
-                for (int x = 0; x < data.imageWidth(); x++) image.setPixelRGBA(x, y, data.image()[y * data.imageWidth() + x]);
+                for (int x = 0; x < data.imageWidth(); x++) image.setPixelRGBA(x, y, pixels[y * data.imageWidth() + x]);
             }
             ResourceLocation texture = new ResourceLocation(DistantTrains.MOD_ID, "impostor/" + UUID.randomUUID());
             Minecraft.getInstance().getTextureManager().register(texture, new ImpostorTexture(image));
@@ -198,12 +211,12 @@ final class CarriageCache {
             float[] l2 = data.l2();
             for (int n = 0; n < l2.length; n += 5) {
                 shellBuilder.vertex(l2[n], l2[n + 1], l2[n + 2]).color(255, 255, 255, 255).uv(l2[n + 3], l2[n + 4])
-                        .uv2(DAYLIGHT).endVertex();
+                        .uv2(light).endVertex();
             }
-            //A texture with fog and day light, see-through pixels dropped: the text shader. Opaque pixels only, so
+            //A texture with fog and light, see-through pixels dropped: the text shader. Opaque pixels only, so
             // its blending changes nothing.
-            Map<RenderType, VertexBuffer> l2Buffers = upload(RenderType.text(texture), shellBuilder);
-            return new Shell(l1Buffers, l2Buffers, texture, data.bounds(), data.faceColours());
+            output.putAll(upload(RenderType.text(texture), shellBuilder));
+            return texture;
         }
 
         private static Map<RenderType, VertexBuffer> upload(RenderType type, BufferBuilder builder) {
@@ -220,6 +233,7 @@ final class CarriageCache {
             l1.values().forEach(VertexBuffer::close);
             l2.values().forEach(VertexBuffer::close);
             if (texture != null) Minecraft.getInstance().getTextureManager().release(texture);
+            if (glowTexture != null) Minecraft.getInstance().getTextureManager().release(glowTexture);
         }
     }
 
@@ -243,7 +257,7 @@ final class CarriageCache {
     //The analysis for the lower levels: one thread at the lowest priority, so it takes at most one core and yields to
     // the game and LOD mods
     private static final ExecutorService analysisThread = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "Distant Trains carriage analysis");
+        Thread thread = new Thread(runnable, "Create: Distant Trains carriage analysis");
         thread.setDaemon(true);
         thread.setPriority(Thread.MIN_PRIORITY);
         return thread;
@@ -251,7 +265,7 @@ final class CarriageCache {
     //Block models of full detail, tesselated like the game's chunk builders do it: off the render thread, at a
     // priority that lets a carriage coming closer get its details in time
     private static final ExecutorService tesselationThread = Executors.newSingleThreadExecutor(runnable -> {
-        Thread thread = new Thread(runnable, "Distant Trains carriage tesselation");
+        Thread thread = new Thread(runnable, "Create: Distant Trains carriage tesselation");
         thread.setDaemon(true);
         thread.setPriority(Thread.NORM_PRIORITY - 1);
         return thread;
@@ -266,6 +280,12 @@ final class CarriageCache {
         // detailed at once, spending all of it in one frame was a freeze
         bakeBudget = Math.min(perSecond, bakeBudget + seconds * perSecond);
         frameBakeStart = 0;
+        //Built again, now with that skin
+        if (Aw.arrivedLate() || CarriageLighting.changed) {
+            CarriageLighting.changed = false;
+            models.values().forEach(Model::close);
+            models.clear();
+        }
         long now = Util.getMillis();
         if (now >= nextSweep) {
             nextSweep = now + 1000;
@@ -274,12 +294,16 @@ final class CarriageCache {
     }
 
     static boolean takeBake() {
-        if (bakeBudget < 1) return false;
+        if (!canBake()) return false;
         long now = Util.getNanos();
         if (frameBakeStart == 0) frameBakeStart = now;
-        else if (now - frameBakeStart > FRAME_BAKE_NANOS) return false;
         bakeBudget--;
         return true;
+    }
+
+    //Whether takeBake would succeed, before asking costlier questions
+    private static boolean canBake() {
+        return bakeBudget >= 1 && (frameBakeStart == 0 || Util.getNanos() - frameBakeStart <= FRAME_BAKE_NANOS);
     }
 
     //Frees what wasn't drawn for a while (see Model)
@@ -321,7 +345,8 @@ final class CarriageCache {
                     return null;
                 }
             }
-            if (!takeBake()) {
+            //Its lower detail levels need the skins' faces. Asked before taking from the budget: waiting costs nothing
+            if (!canBake() || !Aw.ready(tag) || !takeBake()) {
                 pending.put(key, tag);
                 return null;
             }
@@ -503,6 +528,7 @@ final class CarriageCache {
         writing.clear();
         captured.clear();
         spriteColours.clear();
+        Aw.clear();
     }
 
     private static File directory() {
@@ -576,7 +602,7 @@ final class CarriageCache {
         Parsed parsed = parse(tag);
         if (parsed == null) return NONE;
         var level = parsed.level();
-        var parts = shellParts(level.blocks(), level.entities(), level, parsed.origin(), parsed.forward());
+        var parts = shellParts(level.blocks(), level.entities(), level, lit(level), parsed.origin(), parsed.forward());
         var analysis = CompletableFuture.supplyAsync(() -> CarriageShell.build(parts), analysisThread)
                 .exceptionally(e -> {
                     warnOnce("Couldn't work out the lower detail levels of", "a carriage", e);
@@ -617,7 +643,7 @@ final class CarriageCache {
 
     //Full detail being made: the block models' vertices per render type (tesselation thread), then on the render
     // thread the block entity renderers added and everything uploaded
-    private record Tesselation(CarriageLevel level, CompletableFuture<Map<RenderType, ByteBuffer>> blocks) {
+    private record Tesselation(CarriageLevel level, BlockAndTintGetter lit, CompletableFuture<Map<RenderType, ByteBuffer>> blocks) {
         private Map<RenderType, VertexBuffer> upload() {
             Map<RenderType, ByteBuffer> vertices = blocks.getNow(null);
             if (vertices == null) return Map.of();
@@ -625,7 +651,7 @@ final class CarriageCache {
             Set<RenderType> used = new LinkedHashSet<>();
             MultiBufferSource recorder = recorder(builders, used);
             vertices.forEach((layer, data) -> ((BufferBuilder) recorder.getBuffer(layer)).putBulkData(data));
-            recordBlockEntities(level, recorder);
+            recordBlockEntities(level, lit, recorder);
             finish(builders, used, (layer, rendered) -> {
                 VertexBuffer buffer = new VertexBuffer(VertexBuffer.Usage.STATIC);
                 buffer.bind();
@@ -641,11 +667,12 @@ final class CarriageCache {
     // on the render thread, like the game collects it for its chunk builders.
     private static Tesselation tesselate(CarriageLevel level) {
         Map<BlockPos, ModelData> data = modelData(level);
+        BlockAndTintGetter lit = lit(level);
         var blocks = CompletableFuture.supplyAsync(() -> {
             Map<RenderType, ByteBuffer> vertices = new LinkedHashMap<>();
             Set<RenderType> used = new LinkedHashSet<>();
             try {
-                recordBlocks(level, data, recorder(tesselationBuilders, used));
+                recordBlocks(level, lit, data, recorder(tesselationBuilders, used));
                 //Copied out, so the builders are free for the next carriage while this one waits for its upload
                 finish(tesselationBuilders, used, (layer, rendered) -> {
                     ByteBuffer source = rendered.vertexBuffer();
@@ -664,7 +691,7 @@ final class CarriageCache {
             warnOnce("Couldn't tesselate", "a carriage", e);
             return null;
         });
-        return new Tesselation(level, blocks);
+        return new Tesselation(level, lit, blocks);
     }
 
     //Tesselates the carriage like a chunk (block models) plus a still picture of its block entity renderers, and hands
@@ -672,9 +699,30 @@ final class CarriageCache {
     static void record(CarriageLevel level, BiConsumer<RenderType, BufferBuilder.RenderedBuffer> output) {
         Set<RenderType> used = new LinkedHashSet<>();
         MultiBufferSource recorder = recorder(builders, used);
-        recordBlocks(level, modelData(level), recorder);
-        recordBlockEntities(level, recorder);
+        //Unlit: only the BlueMap export records this way, its models aren't lit by the game
+        recordBlocks(level, level, modelData(level), recorder);
+        recordBlockEntities(level, level, recorder);
         finish(builders, used, output);
+    }
+
+    private static BlockAndTintGetter lit(CarriageLevel level) {
+        try {
+            return CarriageLighting.provider.apply(level, level.blocks().keySet());
+        } catch (RuntimeException | LinkageError e) {
+            warnOnce("Couldn't light", "a carriage", e);
+            return level;
+        }
+    }
+
+    //Sky light in full, block light as the carriage is lit there (none unless a lighting mod provides it)
+    private static int light(BlockAndTintGetter lit, BlockPos pos) {
+        return LightTexture.pack(lit.getBrightness(LightLayer.BLOCK, pos), 15);
+    }
+
+    //The block light a block shows to the outside (lamps, lit windows), 0 without a lighting mod
+    @SuppressWarnings("unchecked")
+    private static int glow(BlockAndTintGetter lit, BlockPos pos) {
+        return lit instanceof ToIntFunction<?> glow ? ((ToIntFunction<BlockPos>) glow).applyAsInt(pos) : 0;
     }
 
     //Everything drawn goes into one builder per render type, in the order the types are first used
@@ -700,7 +748,8 @@ final class CarriageCache {
     }
 
     //Block models, like a chunk. Any thread, as the game's chunk builders.
-    private static void recordBlocks(CarriageLevel level, Map<BlockPos, ModelData> entityData, MultiBufferSource recorder) {
+    private static void recordBlocks(CarriageLevel level, BlockAndTintGetter lit, Map<BlockPos, ModelData> entityData,
+                                     MultiBufferSource recorder) {
         var dispatcher = Minecraft.getInstance().getBlockRenderer();
         var random = RandomSource.create();
         var pose = new PoseStack();
@@ -718,7 +767,7 @@ final class CarriageCache {
                     pose.pushPose();
                     pose.translate(pos.getX(), pos.getY(), pos.getZ());
                     try {
-                        dispatcher.renderBatched(state, pos, level, pose, recorder.getBuffer(layer), true, random, data, layer);
+                        dispatcher.renderBatched(state, pos, lit, pose, recorder.getBuffer(layer), true, random, data, layer);
                     } finally {
                         pose.popPose();
                     }
@@ -731,23 +780,80 @@ final class CarriageCache {
 
     //Blocks drawn by a block entity renderer instead of a model (bogeys, Create's sliding doors, many modded doors):
     // their renderer draws once into the recorder, a still picture of them. Render thread.
-    private static void recordBlockEntities(CarriageLevel level, MultiBufferSource recorder) {
+    private static void recordBlockEntities(CarriageLevel level, BlockAndTintGetter lit, MultiBufferSource recorder) {
         var pose = new PoseStack();
         var blockEntityRenderers = Minecraft.getInstance().getBlockEntityRenderDispatcher();
         for (var entity : level.entities().entrySet()) {
             BlockEntity blockEntity = entity.getValue();
             var renderer = blockEntityRenderers.getRenderer(blockEntity);
-            if (renderer == null || unrecordable(blockEntity)) continue;
             BlockPos pos = entity.getKey();
+            if (Aw.LOADED) recordSkin(blockEntity, pos, light(lit, pos), recorder);
+            if (renderer == null || unrecordable(blockEntity)) continue;
             pose.pushPose();
             pose.translate(pos.getX(), pos.getY(), pos.getZ());
             try {
-                renderer.render(blockEntity, 0, pose, recorder, DAYLIGHT, OverlayTexture.NO_OVERLAY);
+                renderer.render(blockEntity, 0, pose, recorder, light(lit, pos), OverlayTexture.NO_OVERLAY);
             } catch (RuntimeException e) {
                 warnOnce("Couldn't bake the block entity renderer of", blockEntity.getBlockState().getBlock(), e);
             }
             pose.popPose();
         }
+    }
+
+    //Skins in the game's entity layers with AW's textures
+    private static void recordSkin(BlockEntity blockEntity, BlockPos pos, int ambient, MultiBufferSource recorder) {
+        Aw.faces(blockEntity, pos, face -> {
+            RenderType layer = face.translucent() ? RenderType.entityTranslucent(face.texture())
+                    : RenderType.entityCutoutNoCull(face.texture());
+            var buffer = recorder.getBuffer(layer);
+            float[] v = face.vertices();
+            int corners = v.length / Aw.Face.STRIDE;
+            int light = face.emissive() ? LightTexture.FULL_BRIGHT : ambient;
+            //The layers draw quads, a triangle repeats its last corner
+            for (int corner = 0; corner < 4; corner++) {
+                int i = Math.min(corner, corners - 1) * Aw.Face.STRIDE;
+                buffer.vertex(v[i], v[i + 1], v[i + 2], v[i + 8] / 255, v[i + 9] / 255, v[i + 10] / 255, v[i + 11] / 255,
+                        v[i + 3], v[i + 4], OverlayTexture.NO_OVERLAY, light, v[i + 5], v[i + 6], v[i + 7]);
+            }
+        });
+    }
+
+    //A skin's faces for the lower detail levels: sampled about every voxel of the shell, each sample a tiny box in
+    // carriage frame coordinates in the colour there
+    private static void skinParts(BlockEntity blockEntity, BlockPos pos, int glow, Vec3 origin, int fx, int fz,
+                                  List<CarriageShell.Part> parts) {
+        Aw.faces(blockEntity, pos, face -> {
+            float[] v = face.vertices();
+            //A triangle is a quad whose last two corners are one
+            int b = Aw.Face.STRIDE, c = 2 * b, d = v.length == 3 * b ? c : 3 * b;
+            int along = samples(v, 0, b, d, c), across = samples(v, 0, d, b, c);
+            for (int i = 0; i < along; i++) {
+                for (int j = 0; j < across; j++) {
+                    float s = (i + 0.5f) / along, t = (j + 0.5f) / across;
+                    float[] at = new float[5];
+                    for (int k = 0; k < 5; k++) {
+                        at[k] = Mth.lerp(t, Mth.lerp(s, v[k], v[b + k]), Mth.lerp(s, v[d + k], v[c + k]));
+                    }
+                    int rgb = Aw.colour(face, at[3], at[4]);
+                    if (rgb < 0) continue;
+                    double x = at[0] - origin.x, z = at[2] - origin.z;
+                    float a = (float) (fx * x + fz * z), o = (float) (-fz * x + fx * z), up = (float) (at[1] - origin.y);
+                    float r = 0.01f;
+                    parts.add(new CarriageShell.Part(new float[] {a - r, a + r, o - r, o + r, up - r, up + r}, rgb,
+                            face.emissive() ? 15 : glow));
+                }
+            }
+        });
+    }
+
+    //Samples for an edge and the one opposite, one per shell voxel
+    private static int samples(float[] v, int from, int to, int otherFrom, int otherTo) {
+        double longest = 0;
+        for (int[] edge : new int[][] {{from, to}, {otherFrom, otherTo}}) {
+            double x = v[edge[1]] - v[edge[0]], y = v[edge[1] + 1] - v[edge[0] + 1], z = v[edge[1] + 2] - v[edge[0] + 2];
+            longest = Math.max(longest, Math.sqrt(x * x + y * y + z * z));
+        }
+        return Mth.clamp((int) Math.ceil(longest * CarriageShell.RES - 0.01), 1, 64);
     }
 
     //Ends the used builders and hands their vertices to output
@@ -772,15 +878,19 @@ final class CarriageCache {
     // Framed Blocks keep theirs) in carriage frame coordinates, with one colour. Left out: bogeys, seats and anything
     // only a block entity renderer draws, except doors, which count as closed so they become flat plates.
     private static List<CarriageShell.Part> shellParts(Map<BlockPos, BlockState> blocks, Map<BlockPos, BlockEntity> entities,
-                                                     CarriageLevel level, Vec3 origin, Direction forward) {
+                                                     CarriageLevel level, BlockAndTintGetter lit, Vec3 origin,
+                                                     Direction forward) {
         var dispatcher = Minecraft.getInstance().getBlockRenderer();
         int fx = forward.getStepX(), fz = forward.getStepZ();
         List<CarriageShell.Part> parts = new ArrayList<>();
+        //Added last: where they share a voxel with a block, the skin shows
+        List<CarriageShell.Part> skinParts = new ArrayList<>();
         for (var block : blocks.entrySet()) {
             BlockPos pos = block.getKey();
             BlockState state = block.getValue();
             Block type = state.getBlock();
             if (type instanceof AbstractBogeyBlock<?> || type instanceof SeatBlock) continue;
+            if (Aw.LOADED && entities.get(pos) != null) skinParts(entities.get(pos), pos, glow(lit, pos), origin, fx, fz, skinParts);
             boolean door = type instanceof DoorBlock;
             if (!door && state.getRenderShape() != RenderShape.MODEL) continue;
             BlockState shapeState = door && state.hasProperty(DoorBlock.OPEN) ? state.setValue(DoorBlock.OPEN, false) : state;
@@ -824,11 +934,12 @@ final class CarriageCache {
                 int rgb = spriteColour(model.getParticleIcon(data));
                 int tint = Minecraft.getInstance().getBlockColors().getColor(state, level, pos, 0);
                 if (tint != -1) rgb = multiply(rgb, tint);
-                parts.add(new CarriageShell.Part(boxes, rgb));
+                parts.add(new CarriageShell.Part(boxes, rgb, glow(lit, pos)));
             } catch (RuntimeException e) {
                 warnOnce("Couldn't get the colour of", type, e);
             }
         }
+        parts.addAll(skinParts);
         return parts;
     }
 

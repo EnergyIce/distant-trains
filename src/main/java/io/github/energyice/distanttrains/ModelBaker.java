@@ -30,12 +30,31 @@ final class ModelBaker {
 
     @SubscribeEvent
     public static void onClientTick(TickEvent.ClientTickEvent event) {
-        if (event.phase != TickEvent.Phase.END || queue.isEmpty() || !CarriageCache.takeBake()) return;
+        if (event.phase != TickEvent.Phase.END || queue.isEmpty()) return;
         var bake = queue.poll();
         byte[] model = null;
         try {
-            var carriage = CarriageCache.parse(BakeClient.read(bake.data()));
+            var tag = BakeClient.read(bake.data());
+            //Skins on their way: later, after the others
+            if (!Aw.ready(tag)) {
+                queue.add(bake);
+                return;
+            }
+            if (!CarriageCache.takeBake()) {
+                queue.addFirst(bake);
+                return;
+            }
+            var carriage = CarriageCache.parse(tag);
             if (carriage != null) model = CarriageExport.export(carriage);
+            //Skins with very many faces: better the carriage without them than none
+            if (model != null && model.length > CarriageModelFormat.MAX_COMPRESSED && Aw.LOADED) {
+                Aw.hidden = true;
+                try {
+                    model = CarriageExport.export(carriage);
+                } finally {
+                    Aw.hidden = false;
+                }
+            }
             if (model != null && model.length > CarriageModelFormat.MAX_COMPRESSED) {
                 LOGGER.warn("Carriage {} of train {} is too big to send to the server's map", bake.id().index(), bake.id().train());
                 model = null;

@@ -6,12 +6,12 @@ issueTrackerURL = "https://github.com/EnergyIce/distant-trains/issues"
 [[mods]]
 modId = "distanttrains_link"
 version = "${file.jarVersion}"
-displayName = "Distant Trains Link"
+displayName = "Create: Distant Trains Link"
 authors = "EnergyIce"
 # Only used where both sides have it, never needed on the other side
 displayTest = "IGNORE_ALL_VERSION"
 description = '''
-What Distant Trains and BlueMap Create Track Overlay share: carriage models baked by players' clients for the server's map. Comes inside both mods.
+What Create: Distant Trains and Create: Bluemap 3D Trackoverlay share: carriage models baked by players' clients for the server's map. Comes inside both mods.
 '''
 
 [[dependencies.distanttrains_link]]

@@ -6,7 +6,7 @@ issueTrackerURL = "https://github.com/EnergyIce/distant-trains/issues"
 [[mods]]
 modId = "distanttrains"
 version = "${file.jarVersion}"
-displayName = "Distant Trains"
+displayName = "Create: Distant Trains"
 authors = "EnergyIce"
 logoFile = "icon.png"
 # Works on any server running Create; on the server it is optional (only /distanttrains bake)
@@ -14,7 +14,7 @@ displayTest = "IGNORE_ALL_VERSION"
 description = '''
 Shows Create trains beyond your render distance, using the train positions Create already syncs for its map integrations.
 Optional on the server: /distanttrains bake sends every train's carriages to your client for detailed LODs.
-Bakes carriages in full detail for servers running BlueMap Create Track Overlay.
+Bakes carriages in full detail for servers running Create: Bluemap 3D Trackoverlay.
 '''
 
 [[dependencies.distanttrains]]

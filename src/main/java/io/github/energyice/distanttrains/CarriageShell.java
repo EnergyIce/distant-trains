@@ -27,13 +27,14 @@ final class CarriageShell {
     private static final double EPSILON = 1e-4;
 
     //boxes: 6 floats per box in frame blocks from the carriage origin: along0, along1, across0, across1, up0, up1
-    record Part(float[] boxes, int rgb) {}
+    //light: the block light it glows with to the outside, 0-15
+    record Part(float[] boxes, int rgb, int light) {}
 
     //l1: 12 floats per quad (4 corners x along, across, up), l1Colours: rgb per quad.
     //l2: 20 floats per quad (4 corners x along, across, up, u, v), textured with image (ABGR pixels, imageWidth wide).
     //bounds: along0, along1, across0, across1, up0, up1. faceColours: rgb per face, FACES order.
     record Data(float[] l1, int[] l1Colours, float[] l2, int[] image, int imageWidth, int imageHeight,
-                float[] bounds, int[] faceColours) {}
+                float[] bounds, int[] faceColours, int[] glow, int[] glowColours) {}
 
     private final int[] origin = new int[3], size = new int[3];
     private final int[] owner;
@@ -60,7 +61,7 @@ final class CarriageShell {
         colours = new int[parts.size()];
         for (int p = 0; p < parts.size(); p++) {
             Part part = parts.get(p);
-            colours[p] = part.rgb();
+            colours[p] = part.rgb() & 0xFFFFFF | part.light() << 24;
             for (int b = 0; b < part.boxes().length; b += 6) {
                 int[] a = voxels(part.boxes()[b], part.boxes()[b + 1]);
                 int[] c = voxels(part.boxes()[b + 2], part.boxes()[b + 3]);
@@ -167,7 +168,8 @@ final class CarriageShell {
             bounds[axis * 2 + 1] = (float) (origin[axis] + high[axis]) / RES;
         }
         return new Data(flatten(l1, 12), l1Colours.stream().mapToInt(Integer::intValue).toArray(), l2,
-                images.pixels, images.width, images.height, bounds, images.faceColours());
+                images.pixels, images.width, images.height, bounds, images.faceColours(images.pixels),
+                images.glows ? images.glow : null, images.glows ? images.faceColours(images.glow) : null);
     }
 
     //The colour a voxel shows on a face, 0 if the voxel isn't on the outer surface there
@@ -181,8 +183,8 @@ final class CarriageShell {
             default -> nu += FACE_SIGN[face];
         }
         if (!inside(na, nc, nu) || !outside[index(na, nc, nu)]) return 0;
-        //Opaque marker bit, so black (0) still counts as a colour
-        return shade(colours[o - 1], SHADES[face]) | 0xFF000000;
+        //A marker bit, so black (0) still counts as a colour, and the light, so lit faces are merged on their own
+        return shade(colours[o - 1], SHADES[face]) | colours[o - 1] & 0x0F000000 | 0x80000000;
     }
 
     //Greedy meshing: per layer of voxels facing one way, merge equal coloured faces into rectangles
@@ -228,7 +230,7 @@ final class CarriageShell {
                         quad[n * 3 + vAxis] = corners[n][1];
                     }
                     quads.add(quad);
-                    quadColours.add(colour & 0xFFFFFF);
+                    quadColours.add(colour & 0x0FFFFFFF);
                     u += w;
                 }
             }
@@ -241,6 +243,9 @@ final class CarriageShell {
         final int[] low, high;
         final int along, across, up, width, height;
         final int[] pixels;
+        //The same pictures with only what glows
+        final int[] glow;
+        private boolean glows;
         //Pixel offsets of the pictures, FACES order (bottom has none)
         final int[][] offsets;
 
@@ -253,6 +258,7 @@ final class CarriageShell {
             width = Math.max(along, 2 * across);
             height = 3 * up + across;
             pixels = new int[width * height];
+            glow = new int[width * height];
             offsets = new int[][]{{0, 2 * up}, null, {0, up}, {0, 0}, {0, 2 * up + across}, {across, 2 * up + across}};
             for (int a = low[0]; a < high[0]; a++) {
                 for (int u = low[2]; u < high[2]; u++) {
@@ -277,7 +283,7 @@ final class CarriageShell {
                 int k = fromLow ? low[axis] + s : high[axis] - 1 - s;
                 int a = axis == 0 ? k : p, c = axis == 1 ? k : axis == 0 ? p : q, u = axis == 2 ? k : q;
                 int o = owner[index(a, c, u)];
-                if (o != 0) return shade(colours[o - 1], SHADES[face]) | 0xFF000000;
+                if (o != 0) return shade(colours[o - 1], SHADES[face]) | colours[o - 1] & 0x0F000000 | 0x80000000;
             }
             return 0;
         }
@@ -286,7 +292,12 @@ final class CarriageShell {
             if (argb == 0) return;
             //NativeImage pixels are ABGR
             int abgr = (argb & 0xFF00FF00) | ((argb >> 16) & 0xFF) | ((argb & 0xFF) << 16);
-            pixels[(offsets[face][1] + y) * width + offsets[face][0] + x] = abgr;
+            int at = (offsets[face][1] + y) * width + offsets[face][0] + x;
+            pixels[at] = abgr | 0xFF000000;
+            if ((argb & 0x0F000000) != 0) {
+                glow[at] = abgr | 0xFF000000;
+                glows = true;
+            }
         }
 
         //Image coordinates (pixels) of a frame point on a face of the outline, grid voxel coordinates
@@ -298,8 +309,9 @@ final class CarriageShell {
             };
         }
 
-        //Average opaque colour per picture, FACES order; bottom is the sides darkened
-        int[] faceColours() {
+        //Average colour per picture over the carriage's pixels, FACES order; bottom is the sides darkened. source: the
+        // pictures, or only what glows in them (dark elsewhere).
+        int[] faceColours(int[] source) {
             int[] result = new int[6];
             int[][] areas = {{along, across}, null, {along, up}, {along, up}, {across, up}, {across, up}};
             for (int face = 0; face < 6; face++) {
@@ -309,6 +321,7 @@ final class CarriageShell {
                     for (int x = 0; x < areas[face][0]; x++) {
                         int p = pixels[(offsets[face][1] + y) * width + offsets[face][0] + x];
                         if (p == 0) continue;
+                        p = source[(offsets[face][1] + y) * width + offsets[face][0] + x];
                         r += p & 0xFF;
                         g += (p >> 8) & 0xFF;
                         b += (p >> 16) & 0xFF;
