@@ -53,9 +53,12 @@ final class AwSkins {
     private static final Set<SmartTexture> retained = new HashSet<>();
     private static final Map<ResourceLocation, NativeImage> images = new HashMap<>();
     private static final Set<String> logged = new HashSet<>();
-    //Skins no longer waited for, and whether one of them came after all
-    private static final Set<String> gaveUp = ConcurrentHashMap.newKeySet();
-    private static volatile boolean arrivedLate;
+    //Skins no longer waited for, and those of them that came after all
+    private static final Set<String> gaveUp = ConcurrentHashMap.newKeySet(), late = ConcurrentHashMap.newKeySet();
+    //Skins that came, and those asked for again because AW had dropped them before they were read: it only keeps a skin
+    // for 30 seconds without use
+    private static final Set<String> loaded = ConcurrentHashMap.newKeySet();
+    private static final Set<String> askedAgain = new HashSet<>();
 
     private AwSkins() {}
 
@@ -80,14 +83,22 @@ final class AwSkins {
                 if (failed.contains(id)) continue;
                 if (SkinBakery.getInstance().getSkin(id) != null) {
                     requested.remove(id);
+                    askedAgain.remove(id);
                     continue;
                 }
                 Long since = requested.get(id);
+                if (since != null && Util.getMillis() - since >= GIVE_UP_MILLIS && loaded.contains(id) && askedAgain.add(id)) since = null;
                 if (since == null) {
                     requested.put(id, Util.getMillis());
+                    loaded.remove(id);
                     SkinBakery.getInstance().loadSkin(TicketManager.RENDERER.get(id), (skin, error) -> {
-                        if (skin == null) failed.add(id);
-                        else if (gaveUp.contains(id)) arrivedLate = true;
+                        if (skin == null) {
+                            failed.add(id);
+                            return;
+                        }
+                        loaded.add(id);
+                        //Only this once: it's loaded again every time a carriage with it is built
+                        if (gaveUp.remove(id)) late.add(id);
                     });
                     ready = false;
                 } else if (Util.getMillis() - since < GIVE_UP_MILLIS) {
@@ -200,10 +211,17 @@ final class AwSkins {
         return red << 16 | green << 8 | blue;
     }
 
-    static boolean arrivedLate() {
-        boolean late = arrivedLate;
-        arrivedLate = false;
-        return late;
+    static Set<String> missing(CompoundTag carriage) {
+        Set<String> missing = new HashSet<>(skins.computeIfAbsent(carriage, AwSkins::skins));
+        missing.retainAll(gaveUp);
+        return missing;
+    }
+
+    static Set<String> arrivedLate() {
+        if (late.isEmpty()) return Set.of();
+        Set<String> arrived = Set.copyOf(late);
+        late.removeAll(arrived);
+        return arrived;
     }
 
     //On leaving a world
@@ -211,6 +229,9 @@ final class AwSkins {
         requested.clear();
         failed.clear();
         gaveUp.clear();
+        late.clear();
+        loaded.clear();
+        askedAgain.clear();
         //The render thread's, carriage models closed before this still point at the textures
         RenderSystem.recordRenderCall(() -> {
             retained.forEach(SmartTexture::release);

@@ -7,6 +7,7 @@ import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraftforge.fml.ModList;
 
+import java.util.Set;
 import java.util.function.Consumer;
 
 //The only way to AwSkins: it links against Armourer's Workshop, so it must not even load without it, and another AW
@@ -53,9 +54,14 @@ final class Aw {
         }
     }
 
-    //Whether a skin arrived that carriages were already built without
-    static boolean arrivedLate() {
-        return LOADED && !broken && AwSkins.arrivedLate();
+    //The skins of a stored carriage that ready no longer waits for
+    static Set<String> missing(CompoundTag carriage) {
+        return LOADED && !broken ? AwSkins.missing(carriage) : Set.of();
+    }
+
+    //Skins that arrived after carriages were already built without them
+    static Set<String> arrivedLate() {
+        return LOADED && !broken ? AwSkins.arrivedLate() : Set.of();
     }
 
     static void clear() {

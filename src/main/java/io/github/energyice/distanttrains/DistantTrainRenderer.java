@@ -38,6 +38,7 @@ import org.joml.Vector3f;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
@@ -101,6 +102,11 @@ public final class DistantTrainRenderer {
     private static final float[] corners = new float[24];
 
     private record CarriageKey(UUID train, int index) {}
+
+    //A train that might be on screen. nearest: blocks to its closest carriage
+    private record InView(UUID id, TrainState state, double nearest) {}
+
+    private static final List<InView> inView = new ArrayList<>();
 
     //backwards: the train drives towards its last carriage (see backwards)
     //waiting: Create reports the train standing at a signal (it only does once the train has stopped)
@@ -253,7 +259,8 @@ public final class DistantTrainRenderer {
         loadSettings();
 
         double now = Util.getNanos() / 1e9;
-        CarriageCache.startFrame(Double.isNaN(lastFrame) ? 0 : now - lastFrame);
+        boolean keep = CarriageCache.startFrame(Double.isNaN(lastFrame) ? 0 : now - lastFrame);
+        double keepDistance = DistantTrainsConfig.client().keepDistance.get();
         lastFrame = now;
         if (snapshots.isEmpty() && !DistantTrains.IS_DEV_BUILD) return;
 
@@ -301,15 +308,25 @@ public final class DistantTrainRenderer {
         hullBuffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         dotBuffer.begin(VertexFormat.Mode.QUADS, DefaultVertexFormat.POSITION_COLOR);
         var trains = snapshots.isEmpty() ? Map.<UUID, TrainState>of() : snapshots.peekLast().trains();
+        inView.clear();
         for (var train : trains.entrySet()) {
             UUID id = train.getKey();
             CarriageCache.trainSeen(id);
             TrainState next = train.getValue();
             double nearest = nearestCarriage(next, cam, dimension);
+            if (keep && nearest <= keepDistance) CarriageCache.keep(id, next.positions().length / 6);
             //Most trains of a big network end here: in another dimension, or where no terrain shows
             if (nearest > lod.range()) continue;
             //Most of the rest is behind the camera, leave before working out where exactly each carriage is
             if (!nearView(culling, next, cam, dimension, maxDistance, pixelSize * (lod.blockPixels() + dotPixels))) continue;
+            inView.add(new InView(id, next, nearest));
+        }
+        //Closest first, they get their models first
+        inView.sort(Comparator.comparingDouble(InView::nearest));
+        for (InView train : inView) {
+            UUID id = train.id();
+            TrainState next = train.state();
+            double nearest = train.nearest();
             int carriages = Math.min(next.positions().length / 6, next.dimensions().size());
             if (!findShown(mc, lod, id, next, carriages)) continue;
             //Far away the train is drawn renderDelay intervals in the past, smooth even when packets come late.
@@ -336,7 +353,7 @@ public final class DistantTrainRenderer {
             still[count - 1] = next.waiting();
 
             //Every client knows every train (TrainPacket), including the map colour picked for it
-            var clientTrain = CreateClient.RAILWAYS.trains.get(train.getKey());
+            var clientTrain = CreateClient.RAILWAYS.trains.get(id);
             int colourIndex = clientTrain == null ? 0 : MapColours.index(clientTrain.mapColorIndex);
             int colour = MapColours.WALLS[colourIndex], outline = MapColours.OUTLINES[colourIndex];
             //Interpolated anchors relative to the camera, laid out like Create's: leading xyz, trailing xyz per
@@ -368,7 +385,7 @@ public final class DistantTrainRenderer {
             //The carriage the train drives towards gets a white end
             int head = next.backwards() ? carriages - 1 : 0;
             for (int i = 0; i < carriages; i++) {
-                if (!here[i] || !shown[i] || loaded.contains(new CarriageKey(train.getKey(), i))) continue;
+                if (!here[i] || !shown[i] || loaded.contains(new CarriageKey(id, i))) continue;
                 int a = i * 6;
                 double fx = anchors[a] - anchors[a + 3], fy = anchors[a + 1] - anchors[a + 4], fz = anchors[a + 2] - anchors[a + 5];
                 double anchorDistance = Math.sqrt(fx * fx + fy * fy + fz * fz);

@@ -173,6 +173,11 @@ public final class DistantTrainsConfig {
         public final ConfigInt bakesPerSecond = i(10, 1, 200, "bakesPerSecond",
                 "Carriage models built per second. Higher fills in faster, lower costs less frame time,",
                 "which matters most when joining a world while an LOD mod loads its terrain too.");
+        public final ConfigInt keepMinutes = i(5, 1, 120, "keepLoadedMinutes",
+                "Minutes a train's detailed model stays loaded while you don't look at it. Its simpler models stay three times as long.",
+                "Higher means trains are there right away when you turn around, but takes more video memory.");
+        public final ConfigInt keepDistance = i(512, 0, 16384, "keepLoadedDistance",
+                "Loaded trains within this many blocks stay loaded however long you look away. 0 turns this off.");
         public final ConfigInt keepDays = i(60, 0, 3650, "deleteUnusedAfterDays",
                 "Delete stored carriages of trains that haven't existed in any world you played in for this many days,",
                 "so the folder doesn't keep trains that were taken apart. Checked when leaving a world. 0 keeps them forever.");

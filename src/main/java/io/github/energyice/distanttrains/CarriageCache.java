@@ -17,6 +17,7 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.phys.AABB;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import com.mojang.logging.LogUtils;
 import com.simibubi.create.CreateClient;
@@ -90,9 +91,14 @@ final class CarriageCache {
     //Cosine between the carriage's axis and the train map's direction needed to tell which way round it is (60°)
     private static final double MIN_AGREEMENT = 0.5;
     private static final Model NONE = new Model(null, Vec3.ZERO, Direction.NORTH, null);
-    //Full detail is freed after this long without being drawn, the shell then still shows. The whole model goes after
-    // MODEL_KEEP, coming back means reading and working it out again. Milliseconds.
-    private static final long FULL_DETAIL_KEEP = 30_000, MODEL_KEEP = 300_000;
+    //Full detail is freed after keepLoadedMinutes without being drawn, the shell then still shows. The whole model goes
+    // after this many times that, coming back means reading and working it out again.
+    private static final int MODEL_KEEP_FACTOR = 3;
+    //Milliseconds until something that failed is tried again, and how often full detail is tried
+    private static final long RETRY = 30_000;
+    private static final int MAX_FAILURES = 3;
+    //Stands for a file that is there but couldn't be read (no format, so nothing can be built from it)
+    private static final CompoundTag UNREADABLE = new CompoundTag();
     //Frame time bakes may take, once the first bake of a frame started. At least one bake per frame within the budget.
     private static final long FRAME_BAKE_NANOS = 2_000_000;
     //Packed light for everything baked: full sky light, no block light. No light data exists out there.
@@ -104,20 +110,24 @@ final class CarriageCache {
     //buffers: L0, the carriage's blocks per render layer, in contraption coordinates. origin: middle of its anchors in
     // contraption coordinates, forward: the contraption direction pointing to its leading end. shell: the lower detail
     // levels, computed in the background (see CarriageShell), uploaded when first needed.
-    // Only what is drawn stays in memory: full detail goes when it wasn't drawn for FULL_DETAIL_KEEP, the whole model
-    // when it wasn't drawn at all for MODEL_KEEP (see sweep). The blocks themselves aren't kept, full detail reads them
+    // Only what is drawn stays in memory: full detail goes when it wasn't drawn for a while, the whole model
+    // when it wasn't drawn at all for longer (see sweep), unless the train is close by (see keep). The blocks themselves aren't kept, full detail reads them
     // from disk again when it's needed.
     static final class Model {
         final Vec3 origin;
         final Direction forward;
         private final Key key;
-        private final CompletableFuture<CarriageShell.Data> analysis;
+        //Null once it became the shell
+        private CompletableFuture<CarriageShell.Data> analysis;
         private Shell shell;
         private Map<RenderType, VertexBuffer> buffers;
         //Full detail on its way: the stored blocks being read, then their block models tesselated in the background
         private CompletableFuture<CompoundTag> source;
         private Tesselation tesselation;
-        private long lastUse = Util.getMillis(), lastFullDetailUse;
+        private long lastUse = Util.getMillis(), lastFullDetailUse, retryAt;
+        private int failures;
+        //Skins it was built without because they took too long
+        private final Set<String> missingSkins = new HashSet<>();
 
         Model(Key key, Vec3 origin, Direction forward, CompletableFuture<CarriageShell.Data> analysis) {
             this.key = key;
@@ -131,19 +141,28 @@ final class CarriageCache {
         Map<RenderType, VertexBuffer> fullDetail() {
             lastFullDetailUse = Util.getMillis();
             if (buffers != null) return buffers;
+            if (lastFullDetailUse < retryAt) return null;
             if (tesselation == null) {
                 if (source == null) source = stored(key);
                 if (!source.isDone() || !canBake() || !Aw.ready(source.join()) || !takeBake()) return null;
-                Parsed parsed = parse(source.join());
+                CompoundTag tag = source.join();
+                Parsed parsed = parse(tag);
                 source = null;
-                if (parsed == null) return buffers = Map.of();
+                if (parsed == null) return failed();
+                missingSkins.addAll(Aw.missing(tag));
                 tesselation = tesselate(parsed.level());
                 return null;
             }
             if (!tesselation.blocks().isDone() || !takeBake()) return null;
             buffers = tesselation.upload();
             tesselation = null;
-            return buffers;
+            return buffers == null ? failed() : buffers;
+        }
+
+        //Tried again later, a few times: what went wrong may have been a one-off
+        private Map<RenderType, VertexBuffer> failed() {
+            retryAt = Util.getMillis() + RETRY;
+            return ++failures < MAX_FAILURES ? null : (buffers = Map.of());
         }
 
         private void releaseFullDetail() {
@@ -159,6 +178,7 @@ final class CarriageCache {
             if (shell == null && analysis != null && analysis.isDone() && takeBake()) {
                 CarriageShell.Data data = analysis.getNow(null);
                 shell = data == null ? Shell.EMPTY : Shell.upload(data);
+                analysis = null;
             }
             return shell == Shell.EMPTY ? null : shell;
         }
@@ -246,6 +266,8 @@ final class CarriageCache {
     //Carriages handed to the disk but not written yet, for reading them back in the meantime
     private static final Map<Key, CompoundTag> writing = new HashMap<>();
     private static final Set<Key> captured = new HashSet<>();
+    //When to read a file again that couldn't be read
+    private static final Map<Key, Long> rereadAt = new HashMap<>();
     private static final Map<RenderType, BufferBuilder> builders = new LinkedHashMap<>();
     //The tesselation thread's own
     private static final Map<RenderType, BufferBuilder> tesselationBuilders = new HashMap<>();
@@ -254,6 +276,8 @@ final class CarriageCache {
     // is new and LOD mods load their terrain too, they can't take over the frame.
     private static double bakeBudget;
     private static long frameBakeStart, nextSweep;
+    //Whether a train had to wait for the budget since the last frame started
+    private static boolean waiting;
     //The analysis for the lower levels: one thread at the lowest priority, so it takes at most one core and yields to
     // the game and LOD mods
     private static final ExecutorService analysisThread = Executors.newSingleThreadExecutor(runnable -> {
@@ -273,23 +297,43 @@ final class CarriageCache {
 
     private CarriageCache() {}
 
-    //seconds: since the previous frame
-    static void startFrame(double seconds) {
+    //seconds: since the previous frame. Returns whether it's time to call keep for the trains close by, once a second.
+    static boolean startFrame(double seconds) {
         int perSecond = DistantTrainsConfig.client().bakesPerSecond.get();
         //At most one second's worth saved up, and FRAME_BAKE_NANOS of it per frame: zooming in turns many carriages
         // detailed at once, spending all of it in one frame was a freeze
         bakeBudget = Math.min(perSecond, bakeBudget + seconds * perSecond);
         frameBakeStart = 0;
-        //Built again, now with that skin
-        if (Aw.arrivedLate() || CarriageLighting.changed) {
+        waiting = false;
+        if (CarriageLighting.changed) {
             CarriageLighting.changed = false;
             models.values().forEach(Model::close);
             models.clear();
         }
+        //Built again, now with that skin
+        Set<String> late = Aw.arrivedLate();
+        if (!late.isEmpty()) {
+            models.values().removeIf(model -> {
+                if (Collections.disjoint(model.missingSkins, late)) return false;
+                model.close();
+                return true;
+            });
+        }
         long now = Util.getMillis();
-        if (now >= nextSweep) {
-            nextSweep = now + 1000;
-            sweep(now);
+        if (now < nextSweep) return false;
+        nextSweep = now + 1000;
+        sweep(now);
+        return true;
+    }
+
+    //Keeps what is loaded of a train as if it had just been drawn
+    static void keep(UUID train, int carriages) {
+        long now = Util.getMillis();
+        for (int i = 0; i < carriages; i++) {
+            Model model = models.get(new Key(train, i));
+            if (model == null || model == NONE) continue;
+            model.lastUse = now;
+            if (model.buffers != null || model.tesselation != null) model.lastFullDetailUse = now;
         }
     }
 
@@ -301,21 +345,29 @@ final class CarriageCache {
         return true;
     }
 
+    //For work nobody is looking at: only what trains on screen leave over
+    static boolean takeSpareBake() {
+        return !waiting && takeBake();
+    }
+
     //Whether takeBake would succeed, before asking costlier questions
     private static boolean canBake() {
-        return bakeBudget >= 1 && (frameBakeStart == 0 || Util.getNanos() - frameBakeStart <= FRAME_BAKE_NANOS);
+        boolean can = bakeBudget >= 1 && (frameBakeStart == 0 || Util.getNanos() - frameBakeStart <= FRAME_BAKE_NANOS);
+        if (!can) waiting = true;
+        return can;
     }
 
     //Frees what wasn't drawn for a while (see Model)
     private static void sweep(long now) {
+        long keep = DistantTrainsConfig.client().keepMinutes.get() * 60_000L;
         var iterator = models.values().iterator();
         while (iterator.hasNext()) {
             Model model = iterator.next();
             if (model == NONE) continue;
-            if (now - model.lastUse > MODEL_KEEP) {
+            if (now - model.lastUse > keep * MODEL_KEEP_FACTOR) {
                 model.close();
                 iterator.remove();
-            } else if (now - model.lastFullDetailUse > FULL_DETAIL_KEEP) {
+            } else if (now - model.lastFullDetailUse > keep) {
                 model.releaseFullDetail();
             }
         }
@@ -336,10 +388,16 @@ final class CarriageCache {
         if (model == null) {
             CompoundTag tag = pending.get(key);
             if (tag == null) {
+                Long reread = rereadAt.get(key);
+                if (reread != null && Util.getMillis() < reread) return null;
                 var future = loading.computeIfAbsent(key, CarriageCache::stored);
                 if (!future.isDone()) return null;
                 loading.remove(key);
                 tag = future.join();
+                if (tag == UNREADABLE) {
+                    rereadAt.put(key, Util.getMillis() + RETRY);
+                    return null;
+                }
                 if (tag == null) {
                     models.put(key, NONE);
                     return null;
@@ -352,6 +410,7 @@ final class CarriageCache {
             }
             pending.remove(key);
             model = prepare(key, tag);
+            if (model != NONE) model.missingSkins.addAll(Aw.missing(tag));
             models.put(key, model);
         }
         if (model == NONE) return null;
@@ -443,10 +502,12 @@ final class CarriageCache {
         Model old = models.remove(key);
         if (old != null) old.close();
         loading.remove(key);
+        rereadAt.remove(key);
         pending.put(key, tag);
         writing.put(key, tag);
         Util.ioPool().execute(() -> {
-            write(key, tag);
+            //Not written: kept in memory instead, for this session
+            if (!write(key, tag)) return;
             //Unless a newer one is on its way already
             RenderSystem.recordRenderCall(() -> writing.remove(key, tag));
         });
@@ -527,6 +588,7 @@ final class CarriageCache {
         pending.clear();
         writing.clear();
         captured.clear();
+        rereadAt.clear();
         spriteColours.clear();
         Aw.clear();
     }
@@ -569,18 +631,19 @@ final class CarriageCache {
         if (deleted > 0) LOGGER.info("Deleted {} cached carriages of trains not seen for {} days", deleted, days);
     }
 
+    //Null if there is no file
     private static CompoundTag read(Key key) {
         File file = file(key);
         if (!file.isFile()) return null;
         try {
             return NbtIo.readCompressed(file);
-        } catch (IOException e) {
-            LOGGER.warn("Couldn't read cached carriage {}: {}", file, e.toString());
-            return null;
+        } catch (IOException | RuntimeException e) {
+            if (warned.add(file.getName())) LOGGER.warn("Couldn't read cached carriage {}: {}", file, e.toString());
+            return UNREADABLE;
         }
     }
 
-    private static void write(Key key, CompoundTag tag) {
+    private static boolean write(Key key, CompoundTag tag) {
         File file = file(key);
         try {
             file.getParentFile().mkdirs();
@@ -588,8 +651,10 @@ final class CarriageCache {
             File temporary = new File(file.getPath() + ".tmp");
             NbtIo.writeCompressed(tag, temporary);
             Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            return true;
         } catch (IOException e) {
             LOGGER.warn("Couldn't store carriage {}: {}", file, e.toString());
+            return false;
         }
     }
 
@@ -644,9 +709,10 @@ final class CarriageCache {
     //Full detail being made: the block models' vertices per render type (tesselation thread), then on the render
     // thread the block entity renderers added and everything uploaded
     private record Tesselation(CarriageLevel level, BlockAndTintGetter lit, CompletableFuture<Map<RenderType, ByteBuffer>> blocks) {
+        //Null if tesselating failed
         private Map<RenderType, VertexBuffer> upload() {
             Map<RenderType, ByteBuffer> vertices = blocks.getNow(null);
-            if (vertices == null) return Map.of();
+            if (vertices == null) return null;
             Map<RenderType, VertexBuffer> buffers = new LinkedHashMap<>();
             Set<RenderType> used = new LinkedHashSet<>();
             MultiBufferSource recorder = recorder(builders, used);

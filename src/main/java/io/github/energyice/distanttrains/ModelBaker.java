@@ -40,7 +40,7 @@ final class ModelBaker {
                 queue.add(bake);
                 return;
             }
-            if (!CarriageCache.takeBake()) {
+            if (!CarriageCache.takeSpareBake()) {
                 queue.addFirst(bake);
                 return;
             }
