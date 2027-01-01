@@ -101,8 +101,8 @@ final class CarriageCache {
     private static final CompoundTag UNREADABLE = new CompoundTag();
     //Frame time bakes may take, once the first bake of a frame started. At least one bake per frame within the budget.
     private static final long FRAME_BAKE_NANOS = 2_000_000;
-    //Packed light for everything baked: full sky light, no block light. No light data exists out there.
-    private static final int DAYLIGHT = LightTexture.pack(0, 15);
+    //Packed light for everything baked: full sky light, no block light. Where a carriage is, TrainBuffer changes it.
+    private static final int DAYLIGHT = TrainBuffer.DAYLIGHT;
     //Mixed into a block's colour as far as its texture is see-through, so glass reads as a dark window
     private static final int WINDOW = 0x2E3A46;
     private static final BufferBuilder shellBuilder = new BufferBuilder(256);
@@ -242,7 +242,7 @@ final class CarriageCache {
         private static Map<RenderType, VertexBuffer> upload(RenderType type, BufferBuilder builder) {
             var rendered = builder.endOrDiscardIfEmpty();
             if (rendered == null) return Map.of();
-            VertexBuffer buffer = new VertexBuffer(VertexBuffer.Usage.STATIC);
+            VertexBuffer buffer = new TrainBuffer();
             buffer.bind();
             buffer.upload(rendered);
             VertexBuffer.unbind();
@@ -719,7 +719,7 @@ final class CarriageCache {
             vertices.forEach((layer, data) -> ((BufferBuilder) recorder.getBuffer(layer)).putBulkData(data));
             recordBlockEntities(level, lit, recorder);
             finish(builders, used, (layer, rendered) -> {
-                VertexBuffer buffer = new VertexBuffer(VertexBuffer.Usage.STATIC);
+                VertexBuffer buffer = new TrainBuffer();
                 buffer.bind();
                 buffer.upload(rendered);
                 buffers.put(layer, buffer);
@@ -1087,7 +1087,7 @@ final class CarriageCache {
     }
 
     //The carriage's blocks as a tiny world for the block renderer: neighbours for face culling and ambient
-    // occlusion, full daylight (no light data out there), tints from the biome around the player.
+    // occlusion, full daylight (see TrainBuffer), tints from the biome around the player.
     record CarriageLevel(Map<BlockPos, BlockState> blocks, Map<BlockPos, BlockEntity> entities) implements BlockAndTintGetter {
         @Override
         public BlockState getBlockState(BlockPos pos) {

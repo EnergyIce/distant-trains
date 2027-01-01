@@ -229,7 +229,7 @@ final class DistantTracks {
                     double lift = chunkDistance * pixelSize * lod.blockPixels();
                     if (!chunk.model.isEmpty()) {
                         modelDraws.add(new DistantTrainRenderer.ModelDraw(chunk.model,
-                                new Matrix4f(pose).translate((float) chunkX, (float) (lift - cam.y), (float) chunkZ)));
+                                new Matrix4f(pose).translate((float) chunkX, (float) (lift - cam.y), (float) chunkZ), DAYLIGHT));
                     }
                     lineMask &= ~(1L << i);
                 }
@@ -254,7 +254,7 @@ final class DistantTracks {
             nearest = Math.min(nearest, closest);
             double lift = pixel * lod.blockPixels();
             modelDraws.add(new DistantTrainRenderer.ModelDraw(region.lines,
-                    new Matrix4f(pose).translate((float) ox, (float) (lift - cam.y), (float) oz)));
+                    new Matrix4f(pose).translate((float) ox, (float) (lift - cam.y), (float) oz), DAYLIGHT));
         }
         //Out of sight, out of range or drawn in another way for a while: the memory goes back
         for (Chunk chunk : chunks.values()) {

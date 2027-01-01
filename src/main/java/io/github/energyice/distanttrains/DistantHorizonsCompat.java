@@ -19,6 +19,7 @@ import org.joml.Matrix4d;
 import org.joml.Matrix4f;
 import org.slf4j.Logger;
 
+import java.util.Arrays;
 import java.util.concurrent.Callable;
 
 //Optional Distant Horizons support through its public API. Only touched once DistantTrains has seen DH installed,
@@ -98,6 +99,32 @@ final class DistantHorizonsCompat {
                         if (point != null && point.blockStateWrapper != null && !point.blockStateWrapper.isAir()) return true;
                     }
                     return false;
+                }
+            };
+        }
+
+        @Override
+        public Callable<byte[]> light(int sectionX, int sectionY, int sectionZ) {
+            return () -> {
+                var repo = DhApi.Delayed.terrainRepo;
+                try (var cache = repo.createSoftCache()) {
+                    var chunk = repo.getAllTerrainDataAtChunkPos(level, sectionX, sectionZ, cache);
+                    if (!chunk.success || chunk.payload == null) return null;
+                    byte[] light = new byte[4096];
+                    Arrays.fill(light, (byte) 15);
+                    int bottom = sectionY << 4;
+                    for (int x = 0; x < 16; x++) {
+                        for (int z = 0; z < 16; z++) {
+                            for (var point : chunk.payload[x][z]) {
+                                if (point == null) continue;
+                                byte value = (byte) (point.blockLightLevel << 4 | point.skyLightLevel);
+                                for (int y = Math.max(bottom, point.bottomYBlockPos); y < Math.min(bottom + 16, point.topYBlockPos); y++) {
+                                    light[LodTerrain.lightIndex(x, y, z)] = value;
+                                }
+                            }
+                        }
+                    }
+                    return light;
                 }
             };
         }

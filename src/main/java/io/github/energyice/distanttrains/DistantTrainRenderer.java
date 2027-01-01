@@ -17,12 +17,15 @@ import net.minecraft.Util;
 import net.minecraft.client.Camera;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.renderer.GameRenderer;
+import net.minecraft.client.renderer.LightTexture;
 import net.minecraft.client.renderer.RenderType;
 import net.minecraft.client.renderer.ShaderInstance;
+import net.minecraft.core.BlockPos;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.util.Mth;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.LightLayer;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.api.distmarker.Dist;
 import net.minecraftforge.client.event.ClientPlayerNetworkEvent;
@@ -92,11 +95,15 @@ public final class DistantTrainRenderer {
     private static Fog fog;
     //The sky's brightness this frame, as the light map has it: 1 by day
     private static float daylight = 1;
+    //How bright it is around the carriage being drawn, for what has no light of its own: daylight, less in a tunnel
+    private static float brightness = 1;
+    //A carriage's light is looked up this often (ms), it can take an upload each time it changes
+    private static final long LIGHT_INTERVAL = 100;
     //Reused every frame instead of allocated per train and carriage. Render thread only.
     private static final Set<CarriageKey> loaded = new HashSet<>();
     private static final List<TrainState> states = new ArrayList<>();
     private static final List<ModelDraw> modelDraws = new ArrayList<>();
-    private static double[] times = new double[MAX_SNAPSHOTS], points = new double[MAX_SNAPSHOTS], anchors = new double[0];
+    private static double[] times = new double[MAX_SNAPSHOTS], points = new double[MAX_SNAPSHOTS], anchors = new double[0], lifts = new double[0];
     private static boolean[] still = new boolean[MAX_SNAPSHOTS], here = new boolean[0], shown = new boolean[0];
     private static final double[] frame = new double[9];
     private static final float[] corners = new float[24];
@@ -120,6 +127,10 @@ public final class DistantTrainRenderer {
     private static final Map<CarriageKey, Integer> levels = new HashMap<>();
     //Carriages that were on visible terrain last time that was known (see onTerrain)
     private static final Set<CarriageKey> onTerrain = new HashSet<>();
+    //The light around a carriage, packed, and when it was looked up
+    private record Light(int packed, long time) {}
+
+    private static final Map<CarriageKey, Light> lights = new HashMap<>();
     private static double lastArrival;
     //Start of the previous frame, for the bake budget (CarriageCache.startFrame)
     private static double lastFrame = Double.NaN;
@@ -174,6 +185,7 @@ public final class DistantTrainRenderer {
         snapshots.clear();
         levels.clear();
         onTerrain.clear();
+        lights.clear();
         LodTerrain.clear();
         if (DistantTrains.IS_DEV_BUILD) DistantTracks.clear();
         CarriageCache.clear();
@@ -217,6 +229,7 @@ public final class DistantTrainRenderer {
         //Trains gone (taken apart, or the world changed) don't need their levels any more
         levels.keySet().removeIf(key -> !trains.containsKey(key.train()));
         onTerrain.removeIf(key -> !trains.containsKey(key.train()));
+        lights.keySet().removeIf(key -> !trains.containsKey(key.train()));
         if (snapshots.size() > MAX_SNAPSHOTS) snapshots.removeFirst();
     }
 
@@ -360,6 +373,7 @@ public final class DistantTrainRenderer {
             // carriage. Boxes are sized against their neighbours, so all of them first.
             if (anchors.length < carriages * 6) anchors = new double[carriages * 6];
             if (here.length < carriages) here = new boolean[carriages];
+            if (lifts.length < carriages) lifts = new double[carriages];
             for (int i = 0; i < carriages; i++) {
                 //null when the carriage is in a portal between dimensions
                 var carriageDimension = next.dimensions().get(i);
@@ -378,6 +392,7 @@ public final class DistantTrainRenderer {
                 //LOD terrain is made of blocks about this big, and its surface rounded up to them: without going up
                 // along, trains would sink into it
                 double lift = Math.sqrt(Mth.lengthSquared(anchors[i * 6], anchors[i * 6 + 1], anchors[i * 6 + 2])) * pixelSize * lod.blockPixels();
+                lifts[i] = lift;
                 anchors[i * 6 + 1] += lift;
                 anchors[i * 6 + 4] += lift;
             }
@@ -385,7 +400,13 @@ public final class DistantTrainRenderer {
             //The carriage the train drives towards gets a white end
             int head = next.backwards() ? carriages - 1 : 0;
             for (int i = 0; i < carriages; i++) {
-                if (!here[i] || !shown[i] || loaded.contains(new CarriageKey(id, i))) continue;
+                if (!here[i] || !shown[i]) continue;
+                var key = new CarriageKey(id, i);
+                if (loaded.contains(key)) {
+                    //Keeps its light up to date, so it has the right one the moment it takes over from the real carriage
+                    light(mc, lod, key, cam, lifts[i]);
+                    continue;
+                }
                 int a = i * 6;
                 double fx = anchors[a] - anchors[a + 3], fy = anchors[a + 1] - anchors[a + 4], fz = anchors[a + 2] - anchors[a + 5];
                 double anchorDistance = Math.sqrt(fx * fx + fy * fy + fz * fz);
@@ -395,6 +416,7 @@ public final class DistantTrainRenderer {
                 float fogAmount = fog == null ? 0 : fog.amount(cx, cy + boxHeight / 2, cz);
                 if (fogAmount >= 0.999f) continue;
                 double pixel = distance * pixelSize;
+                brightness = daylight;
                 //A sphere around the carriage, shrunk towards the camera to within the far plane: that keeps it on the
                 // same side of the other planes, they all go through the camera
                 double radius = anchorDistance < 1e-3 ? pixel * dotPixels : anchorDistance / 2 + MAX_OVERHANG;
@@ -421,7 +443,6 @@ public final class DistantTrainRenderer {
                 frame[6] = ux; frame[7] = uy; frame[8] = uz;
 
                 //Carriages seen up close before: their own detail levels, by how many pixels a block covers
-                var key = new CarriageKey(id, i);
                 double perBlock = 1 / pixel;
                 var model = perBlock * MAX_CARRIAGE_LENGTH >= dotPixels ? CarriageCache.model(id, i) : null;
                 if (model != null) {
@@ -434,10 +455,11 @@ public final class DistantTrainRenderer {
                     var fullDetail = level == L0 ? model.fullDetail() : null;
                     if (level == L0 && (fullDetail == null || fullDetail.isEmpty())) level = L1;
                     if (level == L0 || shell != null) {
+                        int light = level == DOT ? TrainBuffer.DAYLIGHT : light(mc, lod, key, cam, lifts[i]);
                         switch (level) {
-                            case L0 -> modelDraws.add(new ModelDraw(fullDetail, modelView(pose, model, cx, cy, cz, frame)));
-                            case L1 -> modelDraws.add(new ModelDraw(shell.l1(), frameView(pose, cx, cy, cz, frame)));
-                            case L2 -> modelDraws.add(new ModelDraw(shell.l2(), frameView(pose, cx, cy, cz, frame)));
+                            case L0 -> modelDraws.add(new ModelDraw(fullDetail, modelView(pose, model, cx, cy, cz, frame), light));
+                            case L1 -> modelDraws.add(new ModelDraw(shell.l1(), frameView(pose, cx, cy, cz, frame), light));
+                            case L2 -> modelDraws.add(new ModelDraw(shell.l2(), frameView(pose, cx, cy, cz, frame), light));
                             case L3 -> {
                                 boundsCorners(corners, cx, cy, cz, frame, shell.bounds(), pixel * boxMinPixels);
                                 for (int f = 0; f < FACES.length; f++) {
@@ -455,6 +477,7 @@ public final class DistantTrainRenderer {
                     dot(pose, left, up, cx, cy + boxHeight / 2, cz, pixel, maxDistance, tint(colour, 1, fogAmount));
                     continue;
                 }
+                light(mc, lod, key, cam, lifts[i]);
                 //Each end reaches to the middle of the gap to the neighbouring carriage: the leading end towards
                 // the previous carriage's trailing anchor, the trailing end towards the next one's leading anchor
                 double front = i > 0 && here[i - 1] ? overhang(anchors, a, a - 3) : Double.NaN;
@@ -576,7 +599,8 @@ public final class DistantTrainRenderer {
         }
     }
 
-    record ModelDraw(Map<RenderType, VertexBuffer> buffers, Matrix4f modelView) {}
+    //light: packed, for TrainBuffers
+    record ModelDraw(Map<RenderType, VertexBuffer> buffers, Matrix4f modelView, int light) {}
 
     //Model view matrix for things in carriage frame coordinates (along its forward, right, up from the middle of its
     // anchors) -> camera relative world
@@ -634,6 +658,7 @@ public final class DistantTrainRenderer {
                         shader.MODEL_VIEW_MATRIX.upload();
                     }
                     buffer.bind();
+                    if (buffer instanceof TrainBuffer train) train.light(draw.light());
                     buffer.draw();
                 }
                 shader.clear();
@@ -797,6 +822,53 @@ public final class DistantTrainRenderer {
         return terrain;
     }
 
+    //The light around a carriage, packed, and sets brightness to it. Dark in tunnels, lit by the lamps along the track.
+    // lift: how far its anchors were moved up
+    private static int light(Minecraft mc, Lod lod, CarriageKey carriage, Vec3 cam, double lift) {
+        //Nether and End: no sun to hide from
+        if (!mc.level.dimensionType().hasSkyLight()) return TrainBuffer.DAYLIGHT;
+        Light last = lights.get(carriage);
+        long now = Util.getMillis();
+        if (last == null || now - last.time() >= LIGHT_INTERVAL) {
+            //At both ends: they are on the track, the middle of a carriage can be inside a wall in a curve. Halfway
+            // into a tunnel it is halfway dark.
+            int a = carriage.index() * 6;
+            int front = lightAt(mc, lod, cam.x + anchors[a], cam.y + anchors[a + 1] - lift, cam.z + anchors[a + 2]);
+            int back = lightAt(mc, lod, cam.x + anchors[a + 3], cam.y + anchors[a + 4] - lift, cam.z + anchors[a + 5]);
+            //Until the LOD mod has answered it stays as it was
+            if (front != LodTerrain.UNKNOWN && back != LodTerrain.UNKNOWN) {
+                last = new Light(LightTexture.pack(((front >> 4) + (back >> 4) + 1) / 2, ((front & 15) + (back & 15) + 1) / 2), now);
+                lights.put(carriage, last);
+            }
+        }
+        int packed = last == null ? TrainBuffer.DAYLIGHT : last.packed();
+        var type = mc.level.dimensionType();
+        brightness = Math.max(0.05f, Math.max(daylight * LightTexture.getBrightness(type, LightTexture.sky(packed)),
+                LightTexture.getBrightness(type, LightTexture.block(packed))));
+        return packed;
+    }
+
+    //16 * block light + sky light at an anchor, from the game or else the LOD mod. The brighter of its block and the
+    // one above, in case one of them is inside something.
+    private static int lightAt(Minecraft mc, Lod lod, double anchorX, double anchorY, double anchorZ) {
+        int x = Mth.floor(anchorX), y = Mth.floor(anchorY + 0.5), z = Mth.floor(anchorZ), sky = 0, block = 0;
+        boolean loaded = mc.level.getChunkSource().hasChunk(x >> 4, z >> 4);
+        if (!loaded && lod.lodTerrain() == null) return LodTerrain.UNKNOWN;
+        for (int up = 0; up < 2; up++) {
+            if (loaded) {
+                var pos = new BlockPos(x, y + up, z);
+                sky = Math.max(sky, mc.level.getBrightness(LightLayer.SKY, pos));
+                block = Math.max(block, mc.level.getBrightness(LightLayer.BLOCK, pos));
+            } else {
+                int light = LodTerrain.light(lod.lodTerrain(), x, y + up, z);
+                if (light == LodTerrain.UNKNOWN) return light;
+                sky = Math.max(sky, light & 15);
+                block = Math.max(block, light >> 4);
+            }
+        }
+        return block << 4 | sky;
+    }
+
     //The terrain's fog, so carriages fade exactly like the terrain they're on. colour: rgb 0..1. curve: the fog amount
     // at t, the distance's fraction from start to end, not clamped.
     record Fog(float start, float end, float[] colour, Shape shape, DoubleUnaryOperator curve) {
@@ -815,7 +887,7 @@ public final class DistantTrainRenderer {
         }
     }
 
-    //A measured box's face: as dark as the day, what glows on it keeps its brightness
+    //A measured box's face: as dark as its surroundings, what glows on it keeps its brightness
     private static int faceColour(CarriageCache.Shell shell, int face, float fogAmount) {
         int rgb = tint(shell.faceColours()[face], 1, fogAmount);
         if (shell.glowColours() == null) return rgb;
@@ -827,13 +899,13 @@ public final class DistantTrainRenderer {
         return result;
     }
 
-    //colour darkened by shade and by the time of day, then mixed into the fog by fogAmount. These are drawn without
-    // the game's light map, without this they glow at night.
+    //colour darkened by shade and by how dark it is there, then mixed into the fog by fogAmount. These are
+    // drawn without the game's light map, without this they glow at night and in tunnels.
     private static int tint(int colour, float shade, float fogAmount) {
         int rgb = 0;
         for (int channel = 0; channel < 3; channel++) {
             int shift = 16 - channel * 8;
-            float value = ((colour >> shift) & 255) * shade * daylight;
+            float value = ((colour >> shift) & 255) * shade * brightness;
             if (fogAmount > 0) value = Mth.lerp(fogAmount, value, fog.colour()[channel] * 255);
             rgb |= Mth.clamp(Math.round(value), 0, 255) << shift;
         }

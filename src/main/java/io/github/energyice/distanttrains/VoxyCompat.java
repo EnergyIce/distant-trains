@@ -27,7 +27,8 @@ final class VoxyCompat {
     private static Field config, renderDistance, fogIntensity, fogDensity, environmentalFog, subdivision,
             pipeline, framebuffer, textureId, viewProjection;
     private static Method renderingEnabled, renderSystem, fogStart, fogEnd, fogColour, engine,
-            renderProperties, zeroToOneDepth, depthTexture, viewport, holdWorld, releaseWorld, acquireSection, releaseSection, sectionChildren;
+            renderProperties, zeroToOneDepth, depthTexture, viewport, holdWorld, releaseWorld, acquireSection, releaseSection, sectionChildren,
+            sectionVoxels;
 
     static {
         if (available) {
@@ -64,6 +65,7 @@ final class VoxyCompat {
                 Class<?> sectionClass = Class.forName("me.cortex.voxy.common.world.WorldSection", false, loader);
                 releaseSection = sectionClass.getMethod("release");
                 sectionChildren = sectionClass.getMethod("getNonEmptyChildren");
+                sectionVoxels = sectionClass.getMethod("_unsafeGetRawDataArray");
             } catch (ReflectiveOperationException | LinkageError e) {
                 disable(e);
             }
@@ -147,6 +149,39 @@ final class VoxyCompat {
                         if ((children & cell) != 0) return true;
                     }
                     return false;
+                } finally {
+                    releaseWorld.invoke(world);
+                }
+            };
+        }
+
+        //Level 0 has every block, 32 to a section's side. A voxel's top byte is its light, air is nothing but light.
+        @Override
+        public Callable<byte[]> light(int sectionX, int sectionY, int sectionZ) throws ReflectiveOperationException {
+            holdWorld.invoke(world);
+            return () -> {
+                try {
+                    Object section = acquireSection.invoke(world, 0, sectionX >> 1, sectionY >> 1, sectionZ >> 1);
+                    if (section == null) return null;
+                    try {
+                        long[] voxels = (long[]) sectionVoxels.invoke(section);
+                        int corner = (sectionY & 1) << 14 | (sectionZ & 1) << 9 | (sectionX & 1) << 4;
+                        byte[] light = new byte[4096];
+                        long any = 0;
+                        for (int y = 0; y < 16; y++) {
+                            for (int z = 0; z < 16; z++) {
+                                for (int x = 0; x < 16; x++) {
+                                    long voxel = voxels[corner + (y << 10 | z << 5 | x)];
+                                    any |= voxel;
+                                    light[LodTerrain.lightIndex(x, y, z)] = (byte) (voxel >>> 56);
+                                }
+                            }
+                        }
+                        //Only air without any light: the game had no light for it when Voxy stored it, up in the air
+                        return any == 0 ? null : light;
+                    } finally {
+                        releaseSection.invoke(section);
+                    }
                 } finally {
                     releaseWorld.invoke(world);
                 }
